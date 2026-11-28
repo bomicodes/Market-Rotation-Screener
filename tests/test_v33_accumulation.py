@@ -656,3 +656,16 @@ def test_v3813_spread_costs_reduce_returns():
     a=A.option_runner_replay(s,o,lv,"2024-03-05",base_pct=0.30)
     b=A.option_runner_replay(s,o,lv,"2024-03-05",base_pct=0.30,hs=lambda p:0.05)
     assert a and b and b["ret"]<a["ret"] and abs(b["ent"]-1.05)<1e-9
+
+
+def test_v3814_laggard_mode_and_ctx():
+    import app as A, pandas as pd, numpy as np
+    n=400; rng=np.random.default_rng(7); idx=pd.bdate_range("2017-06-01", periods=n)
+    c=50*np.exp(np.cumsum(rng.normal(0.001,0.015,n))); h=c*(1+rng.uniform(0,0.02,n)); l=c*(1-rng.uniform(0,0.02,n)); o=(h+l)/2
+    df=pd.DataFrame({"Open":o,"High":h,"Low":l,"Close":c,"Volume":1e6},index=idx)
+    spy=pd.DataFrame({"Close":100+np.arange(n)*0.02},index=idx); sec=pd.DataFrame({"Close":50*np.exp(np.cumsum(rng.normal(0.0012,0.01,n)))},index=idx)
+    data={"SPY":spy,"XLK":sec,"AAA":df}
+    br,rk,rn=A._rotation_ctx(data,["XLK"],["AAA"])
+    lg=[]; r=A.rotation_strat_backtest(df,sec,spy,None,mode="laggard",log=lg,ctx={"breadth":br,"rank":rk["XLK"],"run":rn["XLK"]})
+    assert r["trades"]%2==0
+    for *_,d in lg: assert d["mode"]=="laggard" and "spy50" in d
