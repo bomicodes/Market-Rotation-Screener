@@ -1,3 +1,8 @@
+v38.15 — rotation lane: A+ tier (tier score 4+: FTFC 3, fresh earnings 2, quiet volume 1, weak breadth 1) vs watch;
+market breadth (share of the scanned universe above its 50-day) with +1 when <=60%; a laggard lane (2+ pts behind its sector,
+below its RS average, above its 50-day, sector rotating in; 2D or 2D-1 entry; sell ALL at +30%), logged as lane rotation_laggard.
+Stock backtest print adds a 2024+ sector-rank check.
+
 v38.14 — round 6 research: rotation backtest gains a laggard mode (2+ pts behind its sector, below its RS average,
 above its 50-day, sector rotating in; 2D or 2D-1 entry) and logs market weather (SPY vs 50/200-day, breadth of the list
 above the 50-day) and sector strength (rank among SPDRs, sessions rotating in); stock and options prints split by A+ score,
