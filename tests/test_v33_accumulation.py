@@ -669,3 +669,17 @@ def test_v3814_laggard_mode_and_ctx():
     lg=[]; r=A.rotation_strat_backtest(df,sec,spy,None,mode="laggard",log=lg,ctx={"breadth":br,"rank":rk["XLK"],"run":rn["XLK"]})
     assert r["trades"]%2==0
     for *_,d in lg: assert d["mode"]=="laggard" and "spy50" in d
+
+
+def test_v3815_tier_and_laggard_signal():
+    import app as A, pandas as pd, numpy as np
+    assert A._rotation_core_score({"ftfc_full":True,"weak_breadth":True})==4
+    assert A._rotation_core_score({"ftfc_full":True})==3
+    z={"weekly_pick":{"expiration":"2026-12-11","strike":24.0,"mid":0.6,"cost":60,"base_hit_at":0.78,"base_hit_pct":30,"plan":"all"}}
+    assert "sell ALL" in A._weekly_label(z)
+    n=120; idx=pd.bdate_range("2026-01-01",periods=n)
+    c=np.linspace(50,70,n); df=pd.DataFrame({"Open":c,"High":c+0.5,"Low":c-0.5,"Close":c,"Volume":1e6},index=idx)
+    r=A.rotation_strat_signal(df,pd.DataFrame({"Close":np.linspace(50,80,n)},index=idx),pd.DataFrame({"Close":np.linspace(100,101,n)},index=idx),mode="laggard")
+    assert r is not None and "checks" in r
+    lines=A.rotation_strat_lines({"rows":[],"breadth":0.55,"weak_breadth":True,"candidates":0,"scanned":10})
+    assert any("weak" in x for x in lines)

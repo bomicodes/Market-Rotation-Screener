@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.14"
+APP_VERSION = "38.15"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -7256,7 +7256,7 @@ def _ftfc_flags(index, o, c, i):
     return out
 
 
-def rotation_strat_signal(df, sector_df, spy_df, weekly=True):
+def rotation_strat_signal(df, sector_df, spy_df, weekly=True, mode="leader"):
     """Pure. Checks the latest bar of `df`; returns a plan dict or None."""
     if df is None or sector_df is None or spy_df is None or len(df)<60: return None
     d=df.dropna(subset=["Open","High","Low","Close"]).copy()
@@ -7279,10 +7279,18 @@ def rotation_strat_signal(df, sector_df, spy_df, weekly=True):
     t1=_strat_type(h.iloc[i-1],l.iloc[i-1],h.iloc[i-2],l.iloc[i-2])
     rng=float(h.iloc[i]-l.iloc[i])
     sig=None
-    if t0=="1" and t1=="2U": sig="2U-1 (inside bar after a 2U)"
-    elif t0=="2D" and rng>0 and c.iloc[i]>=l.iloc[i]+.5*rng and c.iloc[i]>sma20.iloc[i]: sig="failed 2D"
-    checks={"leader":leader,"rotation":rot,"weekly":weekly_ok,"signal":sig}
-    if not sig or not leader or not rot or (weekly and not weekly_ok): return {"ok":False,"checks":checks}
+    if mode=="laggard":
+        # v38.15 (backtest 11/28: 1,070 trades, 64.7% win; best options result after costs)
+        lag=bool(rs.iloc[i]<rs.rolling(20).mean().iloc[i] and (c.iloc[i]/c.iloc[i-20]-1)<=(sec.iloc[i]/sec.iloc[i-20]-1)-0.02 and c.iloc[i]>sma50.iloc[i])
+        if t0=="2D": sig="2D (laggard)"
+        elif t0=="1" and t1=="2D": sig="2D-1 (laggard)"
+        checks={"laggard":lag,"rotation":rot,"signal":sig}
+        if not sig or not lag or not rot: return {"ok":False,"checks":checks}
+    else:
+        if t0=="1" and t1=="2U": sig="2U-1 (inside bar after a 2U)"
+        elif t0=="2D" and rng>0 and c.iloc[i]>=l.iloc[i]+.5*rng and c.iloc[i]>sma20.iloc[i]: sig="failed 2D"
+        checks={"leader":leader,"rotation":rot,"weekly":weekly_ok,"signal":sig}
+        if not sig or not leader or not rot or (weekly and not weekly_ok): return {"ok":False,"checks":checks}
     entry=round(float(h.iloc[i])+.01,2); stop=round(float(l.iloc[i]),2); risk=entry-stop
     if risk<=0: return {"ok":False,"checks":checks}
     r20=lambda s:float(s.iloc[i]/s.iloc[i-20]-1)*100
@@ -7291,7 +7299,7 @@ def rotation_strat_signal(df, sector_df, spy_df, weekly=True):
     except Exception: udr=None
     try: vpr=_vp_room(h.values,l.values,d["Volume"].astype(float).fillna(0).values,i,entry,risk)
     except Exception: vpr=None
-    return {"ok":True,"checks":checks,"signal":sig,"signal_date":str(d.index[i])[:10],"entry":entry,"stop":stop,"vp_room_r":vpr,"ud":udr,
+    return {"ok":True,"mode":mode,"checks":checks,"signal":sig,"signal_date":str(d.index[i])[:10],"entry":entry,"stop":stop,"vp_room_r":vpr,"ud":udr,
             "ftfc":ff,"ftfc_full":all(ff.values()),"ftfc_count":sum(ff.values()),
             "target":round(entry+2*risk,2),"half_at":round(entry+.5*risk,2),"rr":2.0,
             "risk_pct":round(100*risk/entry,2),"rs_vs_sector_20d":round(r20(c)-r20(sec),1),"sector_vs_spy_20d":round(r20(sec)-r20(spy),1)}
@@ -7305,9 +7313,23 @@ try: ROT_OTM_PCT=float(os.environ.get("OTM_PCT") or 0.03)
 except Exception: ROT_OTM_PCT=0.03
 
 
-def _rotation_rank_score(z):
-    """Pure. FTFC full 3, post-earnings 2, quiet 20d volume 1, uncrowded calls 1 (backtested 11/28)."""
+ROT_WEAK_BREADTH=0.60; ROT_APLUS=4; ROT_LAGGARD_TOP=6
+
+
+def _rotation_core_score(z):
+    """Pure. The backtested tier score: FTFC 3 + fresh earnings 2 + quiet volume 1 + weak breadth 1.
+    A+ = 4 or more (stock backtest 2018+: score >=4 won 70.0%, +$131/trade)."""
     sc=0
+    if z.get("ftfc_full"): sc+=3
+    if z.get("earn_bucket")=="post": sc+=2
+    if z.get("ud") is not None and z["ud"]<=ROT_UD_QUIET: sc+=1
+    if z.get("weak_breadth"): sc+=1
+    return sc
+
+
+def _rotation_rank_score(z):
+    """Pure. FTFC full 3, post-earnings 2, quiet 20d volume 1, uncrowded calls 1, weak breadth 1."""
+    sc=1 if z.get("weak_breadth") else 0
     if z.get("ftfc_full"): sc+=3
     if z.get("earn_bucket")=="post": sc+=2
     if z.get("ud") is not None and z["ud"]<=ROT_UD_QUIET: sc+=1
@@ -7317,6 +7339,7 @@ def _rotation_rank_score(z):
 
 def _rotation_reasons(z):
     out=[]
+    if z.get("weak_breadth"): out.append(f"weak breadth ({int(100*(z.get('breadth') or 0))}% above 50d)")
     if z.get("ftfc_full"): out.append("FTFC")
     if z.get("earn_bucket")=="post": out.append("fresh earnings")
     if z.get("ud") is not None and z["ud"]<=ROT_UD_QUIET: out.append(f"quiet volume (up/down {z['ud']})")
@@ -7346,7 +7369,7 @@ def _weekly_otm_pick(t, entry, spot, today=None):
 
 def rotation_strat_payload(budget=250, top=8, weekly=True):
     memberships,data,rrg=_group_universe()
-    spy=data.get("SPY"); cands=[]; seen=0
+    spy=data.get("SPY"); cands=[]; seen=0; above=[]
     for t,gl in memberships.items():
         secs=[g for g in gl if g in SECTORS]
         df=data.get(t)
@@ -7356,11 +7379,17 @@ def rotation_strat_payload(budget=250, top=8, weekly=True):
             if float(c.iloc[-1])<10 or float((c*v).tail(20).mean())<20e6: continue
         except Exception: continue
         seen+=1
-        for g in secs:
-            try: r=rotation_strat_signal(df,data.get(g),spy,weekly=weekly)
-            except Exception: r=None
-            if r and r.get("ok"):
-                cands.append({"ticker":t,"parent":g,"sector":SECTORS.get(g),**r}); break
+        try:
+            above.append(float(c.iloc[-1])>float(c.tail(50).mean()))
+        except Exception: pass
+        done=False
+        for mode in ("leader","laggard"):
+            for g in secs:
+                try: r=rotation_strat_signal(df,data.get(g),spy,weekly=weekly,mode=mode)
+                except Exception: r=None
+                if r and r.get("ok"):
+                    cands.append({"ticker":t,"parent":g,"sector":SECTORS.get(g),**r}); done=True; break
+            if done: break
     # v38.10: catalyst/positioning ranking (backtests 11/28): FTFC, a fresh earnings report (signal 0-10
     # sessions after it), quiet volume before the signal (20d up/down volume <= 1.4), and later uncrowded calls.
     for z in cands:
@@ -7369,11 +7398,17 @@ def rotation_strat_payload(budget=250, top=8, weekly=True):
             E=sorted(set(x.tz_localize(None) if x.tzinfo else x for x in E))
             z["earn_bucket"]=_earn_bucket(df.index,E,len(df)-1) if E else "unknown"
         except Exception: z["earn_bucket"]="unknown"
-        z["rank_score"]=_rotation_rank_score(z)
-    cands.sort(key=lambda z:(-z["rank_score"],-(z.get("ftfc_count") or 0),-z["sector_vs_spy_20d"],-z["rs_vs_sector_20d"]))
-    rows=[]; rejected=[]
+    # v38.15: market breadth (share of the scanned universe above its 50-day). Leaders/laggards that trigger
+    # while breadth is <=60% did better in both backtests (stock 66-69% vs 64.8%; options positive vs negative).
+    breadth=round(float(np.mean(above)),3) if above else None
+    weak=bool(breadth is not None and breadth<=ROT_WEAK_BREADTH)
     for z in cands:
-        if len(rows)>=top: break
+        z["weak_breadth"]=weak; z["breadth"]=breadth
+        z["rank_score"]=_rotation_rank_score(z)
+    cands.sort(key=lambda z:(z.get("mode")!="leader",-z["rank_score"],-(z.get("ftfc_count") or 0),-z["sector_vs_spy_20d"],-z["rs_vs_sector_20d"]))
+    rows=[]; rejected=[]; per_mode={"leader":0,"laggard":0}
+    for z in cands:
+        if per_mode.get(z.get("mode","leader"),0)>=(top if z.get("mode")!="laggard" else ROT_LAGGARD_TOP): continue
         t=z["ticker"]
         try:
             liq=contract_liquidity_gate(t,"0-30",allow_leaps=False)
@@ -7403,6 +7438,7 @@ def rotation_strat_payload(budget=250, top=8, weekly=True):
                 if wk:
                     bp=ROT_BASE_HIT
                     wk["base_hit_at"]=round(wk["mid"]*(1+bp),2); wk["base_hit_pct"]=int(bp*100)
+                    wk["plan"]="all" if z.get("mode")=="laggard" else "half_runner"
                     wk["over_budget"]=bool(wk["cost"]>budget)
                 z["weekly_pick"]=wk
             except Exception as e: z["weekly_pick"]={"error":str(e)[:60]}
@@ -7431,18 +7467,19 @@ def rotation_strat_payload(budget=250, top=8, weekly=True):
             z.update(ea)
             if ea.get("earnings_action")=="skip":
                 rejected.append({"ticker":t,"reason":f"earnings {z.get('next_earnings')} too close to sell before"}); continue
-            rows.append(z)
+            z["core_score"]=_rotation_core_score(z); z["tier"]="A+" if z["core_score"]>=ROT_APLUS else "watch"
+            rows.append(z); per_mode[z.get("mode","leader")]=per_mode.get(z.get("mode","leader"),0)+1
         except Exception as e:
             rejected.append({"ticker":t,"reason":str(e)[:80]})
         finally:
             if NIGHTLY.get("running"):
                 try: _nightly_free_memory(("visible-","alpaca-intraday","alpaca-hour","yf-","chart-","strat-","options-scan","options-v"))
                 except Exception: pass
-    rows.sort(key=lambda z:(-(z.get("rank_score") or 0),-(z.get("ftfc_count") or 0),-z["sector_vs_spy_20d"]))
-    return {"available":True,"rows":rows,"candidates":len(cands),"scanned":seen,"rejected":rejected[:15],"weekly":weekly,
+    rows.sort(key=lambda z:(z.get("mode")!="leader",z.get("tier")!="A+",-(z.get("rank_score") or 0),-(z.get("ftfc_count") or 0),-z["sector_vs_spy_20d"]))
+    return {"available":True,"rows":rows,"candidates":len(cands),"scanned":seen,"rejected":rejected[:15],"weekly":weekly,"breadth":breadth,"weak_breadth":weak,
             "rules":"Leader (beats its SPDR sector, above the 50-day) in a sector beating SPY and improving; weekly candle green; "
                     "STRAT 2U-1 inside bar or failed 2D on the latest bar. Buy-stop over the signal high for the next session only, "
-                    "stop at the signal low. Options: weekly call ~3% OTM (OTM_PCT); sell half at +30% premium (base hit), runner with a break-even stop; if earnings or a product/investor event falls inside the hold, sell by the close the session before. Ranked by FTFC, fresh earnings, quiet volume and uncrowded calls. Check footprint delta on the trigger bar before entering."}
+                    "stop at the signal low. Laggards (2+ pts behind the sector, above the 50-day, 2D or 2D-1 entry): sell all at +30%. A+ = tier score 4+ (FTFC 3, fresh earnings 2, quiet volume 1, weak breadth 1). Options: weekly call ~3% OTM (OTM_PCT); sell half at +30% premium (base hit), runner with a break-even stop; if earnings or a product/investor event falls inside the hold, sell by the close the session before. Ranked by FTFC, fresh earnings, quiet volume and uncrowded calls. Check footprint delta on the trigger bar before entering."}
 
 
 def _rotation_earnings_action(signal_date, next_earnings, max_hold=15):
@@ -7466,12 +7503,12 @@ def rotation_strat_log_rows(payload, date, regime=None):
     rows=[]
     for z in (payload or {}).get("rows") or []:
         p=z.get("entry_plan") or {}; zz=p.get("single") or {}
-        rows.append({"ticker":z["ticker"],"trade_date":date,"lane":"rotation_strat","direction":"bullish","fill":"stop",
+        rows.append({"ticker":z["ticker"],"trade_date":date,"lane":("rotation_laggard" if z.get("mode")=="laggard" else "rotation_strat"),"direction":"bullish","fill":"stop",
                      "entry":z["entry"],"stop":z["stop"],"target":z["target"],"rr":2.0,"max_wait":1,"no_fail_exit":True,
                      "regime":regime,"parent":z.get("parent"),"signal":z.get("signal"),"half_at":z.get("half_at"),"logged_by":"nightly",
                      "flow_bias":(z.get("flow") or {}).get("bias"),"flow_score":(z.get("flow") or {}).get("score"),
                      "days_to_earnings":z.get("days_to_earnings"),"earnings_in_hold":z.get("earnings_in_hold"),
-                     "max_hold":z.get("max_hold") or 15,"sell_by":z.get("sell_by"),"ftfc_full":z.get("ftfc_full"),"vp_room_r":z.get("vp_room_r"),"rank_score":z.get("rank_score"),"earn_bucket":z.get("earn_bucket"),"ud":z.get("ud"),"cp5":z.get("cp5"),
+                     "max_hold":z.get("max_hold") or 15,"sell_by":z.get("sell_by"),"ftfc_full":z.get("ftfc_full"),"vp_room_r":z.get("vp_room_r"),"rank_score":z.get("rank_score"),"core_score":z.get("core_score"),"tier":z.get("tier"),"mode":z.get("mode"),"breadth":z.get("breadth"),"earn_bucket":z.get("earn_bucket"),"ud":z.get("ud"),"cp5":z.get("cp5"),
                      "weekly_pick":z.get("weekly_pick"),"event_ahead":z.get("event_ahead"),"call_wall":z.get("call_wall"),"call_wall_r":z.get("call_wall_r"),"put_wall":z.get("put_wall"),
                      "contract":{"label":_contract_label(zz),"cost":zz.get("cost"),"entry_premium":zz.get("entry_premium"),"symbol":(zz.get("leg") or {}).get("symbol")} if zz else None})
     return rows
@@ -7495,22 +7532,28 @@ def _room_label(z):
 def _weekly_label(z):
     w=z.get("weekly_pick") or {}
     if not w or w.get("error"): return ""
-    return (f" · weekly {w['expiration'][5:]} ${w['strike']}C ≈${w['mid']} (${w['cost']})"
-            f"{' OVER BUDGET' if w.get('over_budget') else ''} → sell half at ${w['base_hit_at']} (+{w['base_hit_pct']}% of your fill); runner: stop at your fill price, hold to the day before expiration or the sell-by date")
+    head=f" · weekly {w['expiration'][5:]} ${w['strike']}C ≈${w['mid']} (${w['cost']}){' OVER BUDGET' if w.get('over_budget') else ''}"
+    if w.get("plan")=="all":
+        return head+f" → sell ALL at ${w['base_hit_at']} (+{w['base_hit_pct']}% of your fill)"
+    return head+f" → sell half at ${w['base_hit_at']} (+{w['base_hit_pct']}% of your fill); runner: stop at your fill price, hold to the day before expiration or the sell-by date"
 
 
 def rotation_strat_lines(payload):
     rows=(payload or {}).get("rows") or []
-    if not rows: return [f"[digest rotation] no setups tonight ({(payload or {}).get('candidates',0)} signals, {(payload or {}).get('scanned',0)} stocks scanned)"]
-    out=[]
-    for k in range(0,len(rows),2):
-        out.append(f"[digest rotation {k//2+1}] "+" | ".join(
-            f"{z['ticker']} ({z['parent']} {z.get('sector_vs_spy_20d'):+}% vs SPY, stock {z.get('rs_vs_sector_20d'):+}% vs sector) {z['signal']} · {_ftfc_label(z)} · {_room_label(z)} · buy-stop {z['entry']} stop {z['stop']} half {z['half_at']} tgt {z['target']} · {_dg_plan(z.get('entry_plan')).split(' · ')[-1]}"
-            f" · flow: {(z.get('flow') or {}).get('read')} (score {(z.get('flow') or {}).get('score')}, {(z.get('flow') or {}).get('bias')})"
-            f" · earnings {z.get('next_earnings')} ({z.get('days_to_earnings')}d){(' · SELL BY '+str(z.get('sell_by'))+' close') if z.get('sell_by') else ''}"
-            f" · score {z.get('rank_score')} ({', '.join(z.get('reasons') or []) or 'no extras'})"
-            f"{_weekly_label(z)}{(' · EVENT '+z['event_ahead']['label']+' '+z['event_ahead']['date']) if z.get('event_ahead') else ''}"
-            for z in rows[k:k+2]))
+    br=(payload or {}).get("breadth")
+    head=f"[digest rotation] breadth {int(100*br)}% of the universe above the 50-day{' (weak: +1 to every setup)' if (payload or {}).get('weak_breadth') else ''} · A+ = score 4+ (trade these), watch = the rest" if br is not None else None
+    if not rows: return ([head] if head else [])+[f"[digest rotation] no setups tonight ({(payload or {}).get('candidates',0)} signals, {(payload or {}).get('scanned',0)} stocks scanned)"]
+    out=[head] if head else []
+    for mode,tag in (("leader","rotation"),("laggard","laggard")):
+        rr=[z for z in rows if z.get("mode","leader")==mode]
+        for k in range(0,len(rr),2):
+            out.append(f"[digest {tag} {k//2+1}] "+" | ".join(
+                f"{z.get('tier','watch').upper()} {z['ticker']} ({z['parent']} {z.get('sector_vs_spy_20d'):+}% vs SPY, stock {z.get('rs_vs_sector_20d'):+}% vs sector) {z['signal']} · {_ftfc_label(z)} · {_room_label(z)} · buy-stop {z['entry']} stop {z['stop']} half {z['half_at']} tgt {z['target']} · {_dg_plan(z.get('entry_plan')).split(' · ')[-1]}"
+                f" · flow: {(z.get('flow') or {}).get('read')} (score {(z.get('flow') or {}).get('score')}, {(z.get('flow') or {}).get('bias')})"
+                f" · earnings {z.get('next_earnings')} ({z.get('days_to_earnings')}d){(' · SELL BY '+str(z.get('sell_by'))+' close') if z.get('sell_by') else ''}"
+                f" · score {z.get('rank_score')} (tier score {z.get('core_score')}: {', '.join(z.get('reasons') or []) or 'no extras'})"
+                f"{_weekly_label(z)}{(' · EVENT '+z['event_ahead']['label']+' '+z['event_ahead']['date']) if z.get('event_ahead') else ''}"
+                for z in rr[k:k+2]))
     return out
 
 
@@ -7520,7 +7563,7 @@ def api_rotation_strat():
         try: budget=int(float(request.args.get("budget") or 250))
         except Exception: budget=250
         force=request.args.get("refresh")=="1"
-        payload,stale,err=cached_refresh_safe(f"rotstrat-v3812:{budget}",lambda:rotation_strat_payload(budget),force=force,ttl=6*3600)
+        payload,stale,err=cached_refresh_safe(f"rotstrat-v3815:{budget}",lambda:rotation_strat_payload(budget),force=force,ttl=6*3600)
         return jsonify({"ok":True,**payload,"stale":stale,"refresh_error":err})
     except Exception as e:return jsonify({"ok":False,"error":str(e)}),500
 
@@ -7716,7 +7759,7 @@ def print_rotation_backtest():
                         rotation_strat_backtest(df,data[etf],data["SPY"],E,earn_mode="exit",log=lg,mode=mode,
                                                 ctx={"breadth":breadth,"rank":rank[etf],"run":run[etf]})
                         for fd,xd,f,legs,d in lg:
-                            trades.append({"t":t,"mode":mode,"pnl":sum(legs),"ftfc":d.get("ftfc"),"eb":d.get("earn_bucket"),"ud":d.get("ud"),
+                            trades.append({"t":t,"sig":d.get("sig"),"mode":mode,"pnl":sum(legs),"ftfc":d.get("ftfc"),"eb":d.get("earn_bucket"),"ud":d.get("ud"),
                                            "spy50":d.get("spy50"),"spy200":d.get("spy200"),"breadth":d.get("breadth"),"rank":d.get("rank"),"run":d.get("run")})
                 except Exception as e:
                     P(f"[bt rot error] {t} {e!r}"[:200])
@@ -7736,6 +7779,14 @@ def print_rotation_backtest():
         for nm_,fn in (("sector rank 1-2",lambda z:z["rank"] is not None and z["rank"]<=2),("sector rank 3-4",lambda z:z["rank"] is not None and 3<=z["rank"]<=4),("sector rank 5+",lambda z:z["rank"] is not None and z["rank"]>=5),
                        ("rotating in 1-10 sessions (early)",lambda z:z["run"] is not None and 1<=z["run"]<=10),("rotating in 11-25 sessions",lambda z:z["run"] is not None and 11<=z["run"]<=25),("rotating in 26+ sessions (late)",lambda z:z["run"] is not None and z["run"]>=26)):
             line("r6 sector","leaders "+nm_,[z for z in L if fn(z)])
+        L24=[z for z in L if (z.get("sig") or "")>="2024-03-01"]
+        line("r6 2024+","leaders since Mar 2024 (same window as the options test)",L24)
+        for nm_,fn in (("sector rank 1-2",lambda z:z["rank"] is not None and z["rank"]<=2),("sector rank 3+",lambda z:z["rank"] is not None and z["rank"]>=3)):
+            line("r6 2024+","leaders since Mar 2024 "+nm_,[z for z in L24 if fn(z)])
+        for yr in range(2018,2027):
+            yy=[z for z in L if (z.get("sig") or "").startswith(str(yr))]
+            a=[z["pnl"] for z in yy if z["rank"] is not None and z["rank"]<=2]; b=[z["pnl"] for z in yy if z["rank"] is not None and z["rank"]>=3]
+            if a and b: P(f"[r6 by year] {yr}: rank 1-2 win {100*np.mean([x>0 for x in a]):.0f}% (n {len(a)}) · rank 3+ win {100*np.mean([x>0 for x in b]):.0f}% (n {len(b)})")
         line("r6 combo","leaders A+ & SPY above 50d",[z for z in L if z["score"]>=5 and z["spy50"]])
         line("r6 combo","leaders A+ & SPY above 50d & sector rank 1-4",[z for z in L if z["score"]>=5 and z["spy50"] and (z["rank"] or 9)<=4])
         line("r6 combo","leaders score>=4 & SPY above 50d",[z for z in L if z["score"]>=4 and z["spy50"]])
@@ -9055,9 +9106,10 @@ def win_rate_slices(days=60, min_n=3):
                      "ftfc":("full" if pl.get("ftfc_full") else "partial") if pl.get("ftfc_full") is not None else "n/a",
                      "room":("n/a" if pl.get("vp_room_r") is None else "vp<1R" if float(pl["vp_room_r"])<1 else "vp1R+"),
                      "cwall":("n/a" if pl.get("call_wall_r") is None else "cw<1R" if float(pl["call_wall_r"])<1 else "cw1R+"),
+                     "tier":pl.get("tier") or "n/a",
                      "mfe":_safe_float(oc.get("mfe_r")),"days":oc.get("days"),
                      "pbe":(oc.get("pbe") or {}) if (oc.get("pbe") or {}).get("status") in ("win","loss") else None})
-    keys=("lane","dir","group","tape","rr","flow","ftfc","room","cwall")
+    keys=("lane","dir","group","tape","rr","flow","ftfc","room","cwall","tier")
     out=[]
     def add(name,sub):
         if len(sub)>=min_n: out.append((name,len(sub),round(100*sum(z["win"] for z in sub)/len(sub)),round(float(np.mean([z["r"] for z in sub])),2),round(100*sum(z["tp1"] for z in sub)/len(sub))))
