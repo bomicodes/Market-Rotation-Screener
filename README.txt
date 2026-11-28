@@ -1,3 +1,8 @@
+v38.14 — round 6 research: rotation backtest gains a laggard mode (2+ pts behind its sector, below its RS average,
+above its 50-day, sector rotating in; 2D or 2D-1 entry) and logs market weather (SPY vs 50/200-day, breadth of the list
+above the 50-day) and sector strength (rank among SPDRs, sessions rotating in); stock and options prints split by A+ score,
+weather, sector rank/timing and laggard vs leader.
+
 v38.12 — rotation lane weekly pick moves ~3% out of the money (OTM_PCT, default 0.03). v38.11: backtest of first strike vs
 ~3% vs ~6% OTM weeklies.
 

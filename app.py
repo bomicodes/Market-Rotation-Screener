@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.13.2"
+APP_VERSION = "38.14"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -7206,6 +7206,42 @@ def _ud_ratio(c, v, i, n=20):
     return round(up/dn,2) if dn>0 else None
 
 
+def _ctx_at(ctx, t, P, i):
+    """Market weather + sector strength at the signal: SPY vs its 50/200-day, breadth (share of the
+    backtest list above its 50-day), the sector's rank among the 10 SPDRs by rotation strength, and how
+    many sessions it has been rotating in."""
+    out={}
+    try:
+        p=pd.Series(P[:i+1]); out["spy50"]=bool(P[i]>p.tail(50).mean()); out["spy200"]=bool(P[i]>p.tail(200).mean()) if i>=200 else None
+    except Exception: pass
+    if ctx:
+        for k in ("breadth","rank","run"):
+            try:
+                v=ctx[k].asof(t); out[k]=None if pd.isna(v) else float(v)
+            except Exception: pass
+    return out
+
+
+def _rotation_ctx(data, etfs, names):
+    """Per-date breadth and per-sector rotation rank / run length (pure given the frames)."""
+    spy=data["SPY"]["Close"].astype(float)
+    above=[]
+    for t in names:
+        df=data.get(t)
+        if df is None: continue
+        c=df["Close"].astype(float).reindex(spy.index).ffill()
+        above.append((c>c.rolling(50).mean()).astype(float).where(c.notna()))
+    breadth=pd.concat(above,axis=1).mean(axis=1) if above else pd.Series(dtype=float)
+    strength={}; run={}
+    for e in etfs:
+        s=data[e]["Close"].astype(float).reindex(spy.index).ffill(); r=s/spy
+        strength[e]=r/r.rolling(20).mean()-1
+        q=((r>r.rolling(20).mean())&(r>r.shift(10))).astype(int)
+        run[e]=q.groupby((q!=q.shift()).cumsum()).cumsum()*q
+    st=pd.DataFrame(strength); rank=st.rank(axis=1,ascending=False)
+    return breadth,{e:rank[e] for e in etfs},run
+
+
 def _ftfc_flags(index, o, c, i):
     """Pure. Full timeframe continuity (bullish): the close above the open of the current
     day, week, month and quarter. Returns {"D":bool,"W":bool,"M":bool,"Q":bool}."""
@@ -7502,7 +7538,7 @@ ROTATION_BT_LIST={"XLK":"AAPL MSFT AMD ORCL CSCO ADBE QCOM TXN NVDA INTC","XLF":
 BT_STATE={"last":0.0,"running":False}
 
 
-def rotation_strat_backtest(df, sec, spy, earnings=None, start="2018-01-01", weekly=True, risk_usd=1000.0, max_hold=15, earn_window=16, intrabar="tv", log=None, earn_mode="skip", ftfc=None, vp_min_room=None):
+def rotation_strat_backtest(df, sec, spy, earnings=None, start="2018-01-01", weekly=True, risk_usd=1000.0, max_hold=15, earn_window=16, intrabar="tv", log=None, earn_mode="skip", ftfc=None, vp_min_room=None, mode="leader", ctx=None):
     """Pure. Replays the rotation STRAT rules bar by bar; one trade at a time.
     Exit B: half at +0.5R (planned risk), stop to break-even, rest at 2R or the
     15-session time stop; on any bar the stop is checked first; on the fill bar
@@ -7531,8 +7567,16 @@ def rotation_strat_backtest(df, sec, spy, earnings=None, start="2018-01-01", wee
         def T(a,b): return _strat_type(h[a],l[a],h[b],l[b])
         if i<2 or any(np.isnan(x) for x in (sma20[i],sma50[i],rs20[i],rsec20[i])) or i<10: i+=1; continue
         t0=T(i,i-1); t1=T(i-1,i-2); rng=h[i]-l[i]
-        sig=(t0=="1" and t1=="2U") or (t0=="2D" and rng>0 and c[i]>=l[i]+.5*rng and c[i]>sma20[i])
-        ok=sig and rs[i]>rs20[i] and c[i]>sma50[i] and rsec[i]>rsec20[i] and rsec[i]>rsec[i-10] and (not weekly or c[i]>wk_open[i])
+        rot=rsec[i]>rsec20[i] and rsec[i]>rsec[i-10]
+        if mode=="laggard":
+            # v38.14 redesign: a laggard (20d return >= 2 pts behind its sector, below its own RS average) that is
+            # still above its 50-day, in a sector rotating in; entry on a 2D bar or a 2D-1 (inside after a 2D).
+            lag=rs[i]<rs20[i] and (c[i]/c[i-20]-1)<=(S[i]/S[i-20]-1)-0.02
+            sig=(t0=="2D") or (t0=="1" and t1=="2D")
+            ok=sig and lag and c[i]>sma50[i] and rot
+        else:
+            sig=(t0=="1" and t1=="2U") or (t0=="2D" and rng>0 and c[i]>=l[i]+.5*rng and c[i]>sma20[i])
+            ok=sig and rs[i]>rs20[i] and c[i]>sma50[i] and rot and (not weekly or c[i]>wk_open[i])
         if not ok: i+=1; continue
         ffl=_ftfc_flags(idx,o,c,i) if (ftfc or log is not None) else None
         if ftfc=="full" and not all(ffl.values()): i+=1; continue
@@ -7593,7 +7637,7 @@ def rotation_strat_backtest(df, sec, spy, earnings=None, start="2018-01-01", wee
             if open1: tr.append((c[k]-fill)*q)
             if open2: tr.append((c[k]-fill)*q)
             halves+=tr; tsum.append(sum(tr))
-            if log is not None: log.append((str(idx[j].date()),str(idx[k].date()),round(fill,2),[round(x) for x in tr],{"ftfc":all(ffl.values()) if ffl else None,"vp_room":vpr,"earn_bucket":_earn_bucket(idx,E,i),"ud":_ud_ratio(c,vol,i),"sig":str(idx[i].date()),"entry":float(entry),"stop":float(stop),"half":float(half_px),"tgt":float(tgt),"cap":str(idx[last].date()),"adj_close":float(c[i])}))
+            if log is not None: log.append((str(idx[j].date()),str(idx[k].date()),round(fill,2),[round(x) for x in tr],{"ftfc":all(ffl.values()) if ffl else None,"vp_room":vpr,"earn_bucket":_earn_bucket(idx,E,i),"ud":_ud_ratio(c,vol,i),"mode":mode,**_ctx_at(ctx,idx[i],P,i),"sig":str(idx[i].date()),"entry":float(entry),"stop":float(stop),"half":float(half_px),"tgt":float(tgt),"cap":str(idx[last].date()),"adj_close":float(c[i])}))
             i=k+1; continue
         fill=max(o[j],entry)
         if fill<=stop: i+=1; continue
@@ -7647,37 +7691,59 @@ def _bt_split_lines(tag, trades, keyfn, label):
     return out
 
 
+def _score_nocp(z):
+    return 3*bool(z.get("ftfc"))+2*(z.get("eb")=="post")+1*(z.get("ud") is not None and z["ud"]<=1.4)
+
+
 def print_rotation_backtest():
     BT_STATE["running"]=True
+    P=lambda x: print(x,flush=True)
     try:
-        etfs=list(ROTATION_BT_LIST)+["SPY"]
-        data={t:_yf_download_retry(t,"10y","1d",timeout=20,attempts=2) for t in etfs}
+        etfs=list(ROTATION_BT_LIST)
+        data={t:_yf_download_retry(t,"10y","1d",timeout=20,attempts=2) for t in etfs+["SPY"]}
+        names=[t for v in ROTATION_BT_LIST.values() for t in v.split()]
+        for t in names: data[t]=_yf_download_retry(t,"10y","1d",timeout=20,attempts=2)
+        breadth,rank,run=_rotation_ctx(data,etfs,names)
         trades=[]
-        for etf,names in ROTATION_BT_LIST.items():
-            for t in names.split():
+        for etf,nm in ROTATION_BT_LIST.items():
+            for t in nm.split():
                 try:
-                    df=_yf_download_retry(t,"10y","1d",timeout=20,attempts=2)
+                    df=data.get(t)
                     if df is None or len(df)<300: continue
-                    E=_bt_earnings(t); lg=[]
-                    r=rotation_strat_backtest(df,data[etf],data["SPY"],E,earn_mode="exit",log=lg)
-                    for fd,xd,f,legs,d in lg:
-                        trades.append({"t":t,"pnl":sum(legs),"ftfc":d.get("ftfc"),"eb":d.get("earn_bucket"),"ud":d.get("ud")})
-                    print(f"[bt cat] {t} trades {r['tn']} win {r['twin']} net {r['net']:+.0f}",flush=True)
+                    E=_bt_earnings(t)
+                    for mode in ("leader","laggard"):
+                        lg=[]
+                        rotation_strat_backtest(df,data[etf],data["SPY"],E,earn_mode="exit",log=lg,mode=mode,
+                                                ctx={"breadth":breadth,"rank":rank[etf],"run":run[etf]})
+                        for fd,xd,f,legs,d in lg:
+                            trades.append({"t":t,"mode":mode,"pnl":sum(legs),"ftfc":d.get("ftfc"),"eb":d.get("earn_bucket"),"ud":d.get("ud"),
+                                           "spy50":d.get("spy50"),"spy200":d.get("spy200"),"breadth":d.get("breadth"),"rank":d.get("rank"),"run":d.get("run")})
                 except Exception as e:
-                    print(f"[bt rot error] {t} {e!r}"[:200],flush=True)
-        P=lambda x: print(x,flush=True)
-        v=[x["pnl"] for x in trades]
-        P(f"[bt cat total] all trades {len(v)} · win {100*np.mean([x>0 for x in v]):.1f}% · per trade {np.mean(v):+.0f} · total {sum(v):+,.0f}")
-        for line in _bt_split_lines("bt cat",trades,lambda z:z["eb"],"earnings"): P(line)
-        uds=[z["ud"] for z in trades if z.get("ud")]
-        if uds:
-            q=np.percentile(uds,[33.3,66.7])
-            fn=lambda z: None if not z.get("ud") else ("1 low (<=%.2f)"%q[0] if z["ud"]<=q[0] else "2 mid" if z["ud"]<=q[1] else "3 high (>%.2f)"%q[1])
-            for line in _bt_split_lines("bt cat",trades,fn,"up/down volume 20d"): P(line)
-            for line in _bt_split_lines("bt cat",[z for z in trades if z.get("ftfc")],fn,"FTFC + up/down volume"): P(line)
-        for line in _bt_split_lines("bt cat",[z for z in trades if z.get("ftfc")],lambda z:z["eb"],"FTFC + earnings"): P(line)
+                    P(f"[bt rot error] {t} {e!r}"[:200])
+        for z in trades: z["score"]=_score_nocp(z)
+        def line(tag,name,sel):
+            v=[z["pnl"] for z in sel]
+            if not v: P(f"[{tag}] {name}: n 0"); return
+            P(f"[{tag}] {name}: trades {len(v)} · win {100*np.mean([x>0 for x in v]):.1f}% · per trade {np.mean(v):+.0f} · total {sum(v):+,.0f}")
+        L=[z for z in trades if z["mode"]=="leader"]; G=[z for z in trades if z["mode"]=="laggard"]
+        line("r6","LEADERS all",L); line("r6","LAGGARDS (redesign) all",G)
+        for nm_,fn in (("score 0-2",lambda z:z["score"]<=2),("score 3-4",lambda z:3<=z["score"]<=4),("score 5-6 (A+)",lambda z:z["score"]>=5),("score >=4",lambda z:z["score"]>=4)):
+            line("r6 score","leaders "+nm_,[z for z in L if fn(z)])
+        for nm_,fn in (("SPY above 50d",lambda z:z["spy50"] is True),("SPY below 50d",lambda z:z["spy50"] is False),
+                       ("SPY above 200d",lambda z:z["spy200"] is True),("SPY below 200d",lambda z:z["spy200"] is False),
+                       ("breadth >60%",lambda z:(z["breadth"] or 0)>.6),("breadth 40-60%",lambda z:z["breadth"] is not None and .4<=z["breadth"]<=.6),("breadth <40%",lambda z:z["breadth"] is not None and z["breadth"]<.4)):
+            line("r6 weather","leaders "+nm_,[z for z in L if fn(z)])
+        for nm_,fn in (("sector rank 1-2",lambda z:z["rank"] is not None and z["rank"]<=2),("sector rank 3-4",lambda z:z["rank"] is not None and 3<=z["rank"]<=4),("sector rank 5+",lambda z:z["rank"] is not None and z["rank"]>=5),
+                       ("rotating in 1-10 sessions (early)",lambda z:z["run"] is not None and 1<=z["run"]<=10),("rotating in 11-25 sessions",lambda z:z["run"] is not None and 11<=z["run"]<=25),("rotating in 26+ sessions (late)",lambda z:z["run"] is not None and z["run"]>=26)):
+            line("r6 sector","leaders "+nm_,[z for z in L if fn(z)])
+        line("r6 combo","leaders A+ & SPY above 50d",[z for z in L if z["score"]>=5 and z["spy50"]])
+        line("r6 combo","leaders A+ & SPY above 50d & sector rank 1-4",[z for z in L if z["score"]>=5 and z["spy50"] and (z["rank"] or 9)<=4])
+        line("r6 combo","leaders score>=4 & SPY above 50d",[z for z in L if z["score"]>=4 and z["spy50"]])
+        for nm_,fn in (("SPY above 50d",lambda z:z["spy50"] is True),("SPY below 50d",lambda z:z["spy50"] is False),("sector rank 1-2",lambda z:(z["rank"] or 9)<=2),
+                       ("post-earnings",lambda z:z["eb"]=="post"),("FTFC",lambda z:z["ftfc"]),("rotating in early (1-10)",lambda z:z["run"] is not None and 1<=z["run"]<=10)):
+            line("r6 laggard","laggards "+nm_,[z for z in G if fn(z)])
     except Exception as e:
-        print(f"[bt rot error] {e!r}",flush=True)
+        P(f"[bt rot error] {e!r}")
     finally:
         BT_STATE["running"]=False
 
@@ -7840,7 +7906,7 @@ def option_trade_replay(sbars, obars, lv, day_cap, prem_tgt=None, hs=None):
             "leg_ret":[(x[3]-paid)/paid for x in legs],"last_exit":max(x[1] for x in legs)}
 
 
-OPT_BT_VARIANTS=(("weekly first strike above",7,16,0.0),("weekly ~3% OTM",7,16,0.03),("weekly ~6% OTM",7,16,0.06))
+OPT_BT_VARIANTS=(("weekly ~3% OTM",7,16,0.03),)
 OPT_BT_PLANS=(("all out at premium +30%",None,99.0,0.30),("all out at premium +50%",None,99.0,0.50),("all out at premium +100%",None,99.0,1.00))
 
 
@@ -7942,8 +8008,15 @@ def option_runner_replay(sbars, obars, lv, day_cap, base_pct=0.30, runner="be", 
     return {"ent":ent,"base":base,"run":run,"ret":(base+run-2*ent)/(2*ent),"run_ret":(run-ent)/ent,"based":True,"peak_ret":(peak-ent)/ent}
 
 
+def _r6(d, pos):
+    z={"ftfc":d.get("ftfc"),"eb":d.get("earn_bucket"),"ud":d.get("ud"),"cp5":(pos or {}).get("cp5"),"mode":d.get("mode"),
+       "spy50":d.get("spy50"),"breadth":d.get("breadth"),"rank":d.get("rank"),"run":d.get("run")}
+    z["score"]=_score_nocp(z)+(1 if z["cp5"] is not None and z["cp5"]<=1.8 else 0)
+    return z
+
+
 SPREAD_TABLE=None
-SPREAD_LEVELS=(0.0,0.01,0.025,0.05)
+SPREAD_LEVELS=(0.01,0.025)
 
 
 def _spread_calibration(tickers):
@@ -7976,9 +8049,10 @@ def _half_spread(p):
     return max(0.01,0.03*p)
 
 
-def _opt_bt_stock(t, etf, data, E, start="2024-03-01"):
+def _opt_bt_stock(t, etf, data, E, start="2024-03-01", ctx=None):
     lg=[]
-    rotation_strat_backtest(data[t],data[etf],data["SPY"],E,earn_mode="exit",log=lg)
+    for mode_ in ("leader","laggard"):
+        rotation_strat_backtest(data[t],data[etf],data["SPY"],E,earn_mode="exit",log=lg,mode=mode_,ctx=ctx)
     trades=[x for x in lg if x[0]>=start]
     if not trades: return []
     end=(pd.Timestamp.now(tz="UTC")-pd.Timedelta(minutes=20))
@@ -8036,10 +8110,10 @@ def _opt_bt_stock(t, etf, data, E, start="2024-03-01"):
                     for kind_,bp in (("all",0.30),("run",0.30)):
                         if kind_=="all":
                             res_=option_trade_replay(sbars,obars,{"entry":base["entry"],"stop":base["stop"],"half":1e12,"tgt":1e12,"fill_date":fd},cap,prem_tgt=bp,hs=hsf)
-                            if res_: rows.append({"sens":True,"plan":f"all out +30% @ {sp_pct*100:g}% half-spread","variant":vname,"opt_ret":res_["opt_ret"],"cost":res_["ent_p"]*100,"eb":d.get("earn_bucket")})
+                            if res_: rows.append({"sens":True,"plan":f"all out +30% @ {sp_pct*100:g}% half-spread","variant":vname,"opt_ret":res_["opt_ret"],"cost":res_["ent_p"]*100,"eb":d.get("earn_bucket"),**_r6(d,pos)})
                         else:
                             r2_=option_runner_replay(sbars,obars,{"entry":base["entry"],"stop":base["stop"],"fill_date":fd},cap,base_pct=bp,runner="be",hs=hsf)
-                            if r2_: rows.append({"sens":True,"plan":f"half +30% runner @ {sp_pct*100:g}% half-spread","variant":vname,"opt_ret":r2_["ret"],"cost":r2_["ent"]*100,"eb":d.get("earn_bucket"),"run_ret":r2_["run_ret"],"based":r2_["based"]})
+                            if r2_: rows.append({"sens":True,"plan":f"half +30% runner @ {sp_pct*100:g}% half-spread","variant":vname,"opt_ret":r2_["ret"],"cost":r2_["ent"]*100,"eb":d.get("earn_bucket"),"run_ret":r2_["run_ret"],"based":r2_["based"],**_r6(d,pos)})
                 for bp in ():
                     for rn in ("be",):
                         rr_=option_runner_replay(sbars,obars,{"entry":base["entry"],"stop":base["stop"],"fill_date":fd},cap,base_pct=bp,runner=rn,hs=_half_spread if SPREAD_TABLE else None)
@@ -8078,19 +8152,37 @@ def print_options_backtest():
               " · ".join(f"${lo:g}-{'' if hi>1e8 else f'${hi:g}'} mid: half-spread ${h_:.3f} (n {n})" for lo,hi,h_,n in SPREAD_TABLE),flush=True)
         etfs=list(ROTATION_BT_LIST)+["SPY"]
         data={x:_yf_download_retry(x,"10y","1d",timeout=20,attempts=2) for x in etfs}
+        _nm=[t for v in ROTATION_BT_LIST.values() for t in v.split()]
+        for _t in _nm: data[_t]=_yf_download_retry(_t,"10y","1d",timeout=20,attempts=2)
+        _br,_rk,_rn=_rotation_ctx(data,list(ROTATION_BT_LIST),_nm)
         allr=[]
         for etf,names in ROTATION_BT_LIST.items():
             for t in names.split():
                 try:
                     data[t]=_yf_download_retry(t,"10y","1d",timeout=20,attempts=2)
                     if data[t] is None or len(data[t])<300: continue
-                    rows=_opt_bt_stock(t,etf,data,_bt_earnings(t))
+                    rows=_opt_bt_stock(t,etf,data,_bt_earnings(t),ctx={"breadth":_br,"rank":_rk[etf],"run":_rn[etf]})
                     allr+=rows
-                    data.pop(t,None)
                     print(f"[bt opt prog] {t} rows {len(rows)}",flush=True)
                 except Exception as e:
                     print(f"[bt opt err] {t} {e!r}"[:200],flush=True)
         P=lambda s: print("[bt opt] "+s,flush=True)
+        for sp_pct in SPREAD_LEVELS:
+            for base_ in ("all out +30%","half +30% runner"):
+                pname=f"{base_} @ {sp_pct*100:g}% half-spread"; rr=[r for r in allr if r.get("sens") and r["plan"]==pname]
+                def sh(lab,sel):
+                    if sel:
+                        v=[r["opt_ret"] for r in sel]
+                        P(f"R6 {pname} | {lab}: n {len(v)} win {100*np.mean([x>0 for x in v]):.0f}% avg {100*np.mean(v):+.1f}%")
+                Ld=[r for r in rr if r.get("mode")=="leader"]; Gd=[r for r in rr if r.get("mode")=="laggard"]
+                sh("LEADERS",Ld); sh("LAGGARDS",Gd)
+                sh("leaders score 0-2",[r for r in Ld if r["score"]<=2]); sh("leaders score 3-4",[r for r in Ld if 3<=r["score"]<=4]); sh("leaders score 5+ (A+)",[r for r in Ld if r["score"]>=5])
+                sh("leaders SPY above 50d",[r for r in Ld if r.get("spy50") is True]); sh("leaders SPY below 50d",[r for r in Ld if r.get("spy50") is False])
+                sh("leaders breadth >60%",[r for r in Ld if (r.get("breadth") or 0)>.6]); sh("leaders breadth <=60%",[r for r in Ld if r.get("breadth") is not None and r["breadth"]<=.6])
+                sh("leaders sector rank 1-2",[r for r in Ld if (r.get("rank") or 9)<=2]); sh("leaders sector rank 3+",[r for r in Ld if (r.get("rank") or 0)>=3])
+                sh("leaders rotating in early (1-10)",[r for r in Ld if r.get("run") is not None and 1<=r["run"]<=10]); sh("leaders rotating in late (26+)",[r for r in Ld if (r.get("run") or 0)>=26])
+                sh("leaders A+ & SPY above 50d",[r for r in Ld if r["score"]>=5 and r.get("spy50")])
+                sh("laggards SPY above 50d",[r for r in Gd if r.get("spy50") is True]); sh("laggards post-earnings",[r for r in Gd if r.get("eb")=="post"])
         for vname,_,_,_ in OPT_BT_VARIANTS:
             for sp_pct in SPREAD_LEVELS:
                 for base_ in ("all out +30%","half +30% runner"):
