@@ -1,3 +1,6 @@
+v38.29
+- Post-earnings continuation lane adds watch-only puts (the mirror setup: down day 1, bounce held below the prior-day low, off the low). Shown as gray WATCH PUT cards with no buy plan, logged with side P and graded nightly; calls and watch puts have separate records (page header, digest).
+
 v38.28
 - Post-earnings strangle test with the late-day entry and per-leg base-hit exits (workflow kind=pestr), vs the single leg in the day-1 direction. Server log only.
 
