@@ -1,3 +1,6 @@
+v38.23
+- Post-earnings single-leg test on real OPRA prices (/api/backtest/pedir/print, workflow kind=pedir): reversal vs continuation weekly calls/puts bought at the day-1 close, sliced by day-1 move vs the pre-report straddle (expected move), IV crush, close location and direction. Server log only.
+
 v38.22
 - Post-earnings strangles on real OPRA prices since 2024 (/api/backtest/pereal/print, workflow kind=pereal): ~25-delta legs picked by implied delta from a strike ladder at the day-1 close, graded with the live grade_strangle; spread sensitivity, real IV vs realized vol, slices by day-1 move size, spike, grade, cost. Server log only.
 

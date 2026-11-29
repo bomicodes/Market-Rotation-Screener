@@ -719,3 +719,17 @@ def test_pe_pick_legs_picks_otm_25_delta_pair():
     pk=app.pe_pick_legs(S,T,rows)
     assert pk is not None and pk[0][2]>S and pk[1][2]<S
     assert 0.3<pk[2]<0.5
+
+
+def test_single_leg_replay_target_and_runner():
+    import app
+    bars=[{"t":"2026-01-02","h":1.0,"c":1.0},{"t":"2026-01-05","h":1.4,"c":1.35},{"t":"2026-01-06","h":2.2,"c":2.0},{"t":"2026-01-07","h":2.1,"c":1.9}]
+    assert app.single_leg_replay(bars,1.0,"2026-01-02","2026-01-09",.30,-.40,5)==30.0
+    r=app.single_leg_replay(bars,1.0,"2026-01-02","2026-01-07",.30,None,99,True)
+    assert abs(r-(0.30+0.9)/2*100)<1e-6
+
+
+def test_single_leg_replay_stop_on_close():
+    import app
+    bars=[{"t":"2026-01-05","h":1.05,"c":0.55}]
+    assert abs(app.single_leg_replay(bars,1.0,"2026-01-02","2026-01-09",.30,-.40,5)-(-45.0))<1e-6
