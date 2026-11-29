@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.16"
+APP_VERSION = "38.16.1"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -7479,7 +7479,11 @@ def rotation_strat_payload(budget=250, top=8, weekly=True):
             if ea.get("earnings_action")=="skip":
                 rejected.append({"ticker":t,"reason":f"earnings {z.get('next_earnings')} too close to sell before"}); continue
             z["core_score"]=_rotation_core_score(z); z["setup_score"]=_rotation_setup_score(z)
-            z["tier"]="A+" if z["core_score"]>=ROT_APLUS else ("A" if z["setup_score"]>=ROT_APLUS else "watch")
+            if z.get("mode")=="laggard":
+                # backtest 11/28: laggards with setup score 2+ won 67.7% (+$133/trade) vs 62.6% (+$42)
+                z["tier"]="A" if z["setup_score"]>=2 else "watch"
+            else:
+                z["tier"]="A+" if z["core_score"]>=ROT_APLUS else ("A" if z["setup_score"]>=ROT_APLUS else "watch")
             rows.append(z); per_mode[z.get("mode","leader")]=per_mode.get(z.get("mode","leader"),0)+1
         except Exception as e:
             rejected.append({"ticker":t,"reason":str(e)[:80]})
@@ -7553,7 +7557,7 @@ def _weekly_label(z):
 def rotation_strat_lines(payload):
     rows=(payload or {}).get("rows") or []
     br=(payload or {}).get("breadth")
-    head=f"[digest rotation] breadth {int(100*br)}% of the universe above the 50-day{' (weak: +1 to every setup)' if (payload or {}).get('weak_breadth') else ''} · A+ = tier score 4+ · A = setup score 4+ without earnings · watch = the rest" if br is not None else None
+    head=f"[digest rotation] breadth {int(100*br)}% of the universe above the 50-day{' (weak: +1 to every setup)' if (payload or {}).get('weak_breadth') else ''} · leaders: A+ = tier score 4+, A = setup score 4+ (no earnings needed) · laggards: A = setup score 2+ · watch = the rest" if br is not None else None
     if not rows: return ([head] if head else [])+[f"[digest rotation] no setups tonight ({(payload or {}).get('candidates',0)} signals, {(payload or {}).get('scanned',0)} stocks scanned)"]
     out=[head] if head else []
     for mode,tag in (("leader","rotation"),("laggard","laggard")):
