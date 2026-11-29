@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.20"
+APP_VERSION = "38.21"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -4438,7 +4438,7 @@ def auth_required():
 def protect_app():
     # v29: the nightly trigger/status endpoints are public but self-limiting
     # (one run per market close, no data returned beyond run status).
-    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print") or request.path.startswith("/static/"):
+    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print") or request.path.startswith("/static/"):
         return None
     if auth_required():
         if request.path.startswith("/api/"):
@@ -8563,6 +8563,187 @@ def api_backtest_events_print():
     if EV_STATE["running"] or time.time()-EV_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
     EV_STATE["last"]=time.time()
     threading.Thread(target=print_event_study,daemon=True,name="bt-ev").start()
+    return jsonify({"ok":True,"queued":True})
+
+
+# ---------------------------------------------------------------------------
+# v38.21 POST-EARNINGS MOVE STUDY (strangle lane)
+# For every report since 2018 on the rotation + out-of-sample names: check the
+# calendar date against the volume spike (same day-1 logic as the live lane), then
+# measure the move AFTER the day-1 close -- the strangle's entry -- vs the same stock
+# on normal days, and replay the lane's rules (leg +150%, -35% combined at a close,
+# 2-session time stop) on a modeled 1-week 25-delta strangle priced with Black-Scholes
+# at IV = pre-report realized vol x M (M = 1.0 / 1.3 / 1.6; real post-report IV is
+# unknown here, so the results are shown across all three). Ends with the names on
+# the calendar for the next 14 days and their own history. Server log only.
+PE_STATE={"running":False,"last":0.0}
+PE_TS=7          # sessions to expiry at entry (a 1-week contract bought mid-week)
+
+
+def _put_from_call(c, S, K): return c-S+K
+
+
+def _pe_strangle(S, sig_a, T):
+    """25-delta strikes and prices (r=0)."""
+    from math import exp, sqrt
+    v=sig_a*sqrt(T)
+    Kc=S*exp(.674*v+.5*v*v); Kp=S*exp(-.674*v+.5*v*v)
+    c=_bs_call(S,Kc,T,sig_a,0.0); p=_put_from_call(_bs_call(S,Kp,T,sig_a,0.0),S,Kp)
+    return Kc,Kp,c,p
+
+
+def pe_strangle_replay(h, l, c, i, sig_a, tstop=2, tp=150, stop=-35):
+    """Pure. Enter at close[i]; walk later sessions. Returns (pct, exit, best_leg_pct) or None."""
+    S=float(c[i]); T0=PE_TS/252
+    Kc,Kp,ec,ep=_pe_strangle(S,sig_a,T0); tot=ec+ep
+    if tot<=0 or ec<=0 or ep<=0: return None
+    best=0.0
+    for k in range(1,PE_TS):
+        j=i+k
+        if j>=len(c): return None
+        T=(PE_TS-k)/252
+        cv_h=_bs_call(float(h[j]),Kc,T,sig_a,0.0); pv_l=_put_from_call(_bs_call(float(l[j]),Kp,T,sig_a,0.0),float(l[j]),Kp)
+        cc=_bs_call(float(c[j]),Kc,T,sig_a,0.0); pc=_put_from_call(_bs_call(float(c[j]),Kp,T,sig_a,0.0),float(c[j]),Kp)
+        best=max(best,(cv_h/ec-1)*100,(pv_l/ep-1)*100)
+        if cv_h>=ec*(1+tp/100): return ((ec*(1+tp/100)+pc)/tot-1)*100,"call tp",best
+        if pv_l>=ep*(1+tp/100): return ((ep*(1+tp/100)+cc)/tot-1)*100,"put tp",best
+        comb=((cc+pc)/tot-1)*100
+        if comb<=stop: return comb,"stop",best
+        if k>=tstop: return comb,"time",best
+    return None
+
+
+def _pe_summ(v):
+    if not v: return "n 0"
+    p=[x[0] for x in v]
+    return (f"n {len(v)} · win {100*np.mean([x>0 for x in p]):.0f}% · avg {np.mean(p):+.1f}% · median {np.median(p):+.1f}% · "
+            f"leg +150% {100*np.mean([x[1].endswith('tp') for x in v]):.0f}% · stopped {100*np.mean([x[1]=='stop' for x in v]):.0f}%")
+
+
+def _pe_moves(h, l, c, i, n):
+    S=float(c[i]); up=max(float(x) for x in h[i+1:i+n+1])/S-1; dn=min(float(x) for x in l[i+1:i+n+1])/S-1
+    return up, dn, float(c[i+n])/S-1
+
+
+def print_pe_study(universe="all"):
+    PE_STATE["running"]=True
+    P=lambda x: print(x,flush=True)
+    MS=(1.0,1.3,1.6)
+    try:
+        LST=dict(ROTATION_BT_LIST)
+        if universe!="in":
+            for k,v in ROTATION_OOS_LIST.items(): LST[k]=(LST.get(k,"")+" "+v).strip()
+        names=sorted({t for v in LST.values() for t in v.split()})
+        spy=_yf_download_retry("SPY","10y","1d",timeout=20,attempts=2)
+        spc=spy["Close"].astype(float)
+        P(f"[pe] post-earnings move study · {len(names)} names · reports since 2018 · entry = day-1 close · 1-week 25-delta strangle model (IV = pre-report realized vol x {'/'.join(map(str,MS))})")
+        ev=[]; base=[]; cal={"dates":0,"spike_on_date":0,"moved_to_prior":0,"no_spike":0}; upcoming=[]; per={}
+        today=pd.Timestamp.now().normalize()
+        for t in names:
+            try:
+                df=_yf_download_retry(t,"10y","1d",timeout=20,attempts=2)
+                if df is None or len(df)<300: continue
+                df=df.dropna(subset=["Open","High","Low","Close","Volume"])
+                idx=df.index; h=df["High"].astype(float).values; l=df["Low"].astype(float).values; c=df["Close"].astype(float).values
+                v=df["Volume"].astype(float).values; lr=np.diff(np.log(c),prepend=np.nan)
+                E=_bt_earnings(t)
+                try: E=sorted(set(E)|{pd.Timestamp(x).normalize() for x in (earnings_dates_cached(t) or [])})
+                except Exception: pass
+                fut=[e for e in E if today<=e<=today+pd.Timedelta(days=14)]
+                if fut: upcoming.append((t,str(fut[0].date())))
+                past=[e for e in E if pd.Timestamp("2018-02-01")<=e<today]
+                d1s=[]
+                for e in past:
+                    i0=event_session_index(df,e)
+                    if i0 is None or i0<70 or i0>=len(df)-PE_TS-1: continue
+                    i=confirm_day1_index(df,i0); cal["dates"]+=1
+                    base_v=float(np.nanmean(v[max(0,i-21):i-1])); spk=v[i]/base_v if base_v>0 else 0
+                    if spk<1.5: cal["no_spike"]+=1
+                    elif i!=i0: cal["moved_to_prior"]+=1
+                    else: cal["spike_on_date"]+=1
+                    d1s.append((e,i))
+                evi=set()
+                for e,i in d1s:
+                    sd=float(np.nanstd(lr[i-22:i-1]))
+                    if not np.isfinite(sd) or sd<=0: continue
+                    for k in range(i-15,i+16): evi.add(k)
+                    prior=[x for x,_ in d1s if x<e-pd.Timedelta(days=20)]
+                    try:
+                        mdown=bool(spc.reindex(idx).ffill().iloc[i]<spc.reindex(idx).ffill().iloc[i-5])
+                        ft=day1_follow_through(df,None,prior,mdown,day1_date=str(idx[i])[:10]) or {}
+                    except Exception: ft={}
+                    react=c[i]/c[i-1]-1; rng=max(h[i]-l[i],1e-9)
+                    loc=((c[i]-l[i])/rng) if react>=0 else ((h[i]-c[i])/rng)
+                    m2=_pe_moves(h,l,c,i,2); m5=_pe_moves(h,l,c,i,5)
+                    r={"t":t,"d":str(idx[i])[:10],"sd":sd,"react":react,"rs":abs(react)/sd,"loc":loc,"label":ft.get("label"),"ratio":ft.get("ratio"),
+                       "m2":m2,"m5":m5,"yr":int(str(idx[i])[:4])}
+                    for M in MS:
+                        r[f"s{M}"]=pe_strangle_replay(h,l,c,i,sd*np.sqrt(252)*M,2)
+                        r[f"s5_{M}"]=pe_strangle_replay(h,l,c,i,sd*np.sqrt(252)*M,5)
+                    ev.append(r); per.setdefault(t,[]).append(r)
+                for j in range(260,len(c)-PE_TS-1,5):
+                    if j in evi or idx[j]<pd.Timestamp("2018-02-01"): continue
+                    sd=float(np.nanstd(lr[j-21:j]))
+                    if not np.isfinite(sd) or sd<=0: continue
+                    b={"sd":sd,"m2":_pe_moves(h,l,c,j,2),"m5":_pe_moves(h,l,c,j,5)}
+                    for M in MS: b[f"s{M}"]=pe_strangle_replay(h,l,c,j,sd*np.sqrt(252)*M,2)
+                    base.append(b)
+            except Exception as e:
+                P(f"[pe] {t} error {e!r}"[:160])
+        n=max(cal["dates"],1)
+        P(f"[pe calendar] {cal['dates']} report dates checked · volume spike on the calendar's session {100*cal['spike_on_date']/n:.0f}% · spike on the session BEFORE (calendar a day late) {100*cal['moved_to_prior']/n:.0f}% · no clear spike {100*cal['no_spike']/n:.0f}%")
+        def mv(rows,key,N):
+            if not rows: return "n 0"
+            ex=[max(r[key][0],-r[key][1]) for r in rows]; sdn=[x/(r["sd"]*np.sqrt(N)) for x,r in zip(ex,rows)]
+            cl=[abs(r[key][2]) for r in rows]
+            return (f"n {len(rows)} · median biggest swing {100*np.median(ex):.1f}% · swing ≥5% {100*np.mean([x>=.05 for x in ex]):.0f}% · ≥10% {100*np.mean([x>=.10 for x in ex]):.0f}% · "
+                    f"swing ≥2x its normal {N}-day move {100*np.mean([x>=2 for x in sdn]):.0f}% · close {N}d later ≥5% away {100*np.mean([x>=.05 for x in cl]):.0f}%")
+        P(f"[pe moves] after day 1, next 2 sessions: {mv(ev,'m2',2)}")
+        P(f"[pe moves] normal days, next 2 sessions: {mv(base,'m2',2)}")
+        P(f"[pe moves] after day 1, next 5 sessions: {mv(ev,'m5',5)}")
+        P(f"[pe moves] normal days, next 5 sessions: {mv(base,'m5',5)}")
+        for M in MS:
+            P(f"[pe strangle IVx{M}] after day 1 (2-session time stop): {_pe_summ([r[f's{M}'] for r in ev if r[f's{M}']])}")
+            P(f"[pe strangle IVx{M}] after day 1 (5-session hold): {_pe_summ([r[f's5_{M}'] for r in ev if r[f's5_{M}']])}")
+            P(f"[pe strangle IVx{M}] normal days (2-session): {_pe_summ([b[f's{M}'] for b in base if b[f's{M}']])}")
+        M=1.3
+        def sl(name,f):
+            g={}
+            for r in ev:
+                k=f(r)
+                if k is None or not r[f"s{M}"]: continue
+                g.setdefault(k,[]).append(r)
+            for k in sorted(g,key=str):
+                rows=g[k]
+                P(f"[pe slice] {name}={k}: strangle IVx{M} {_pe_summ([r[f's{M}'] for r in rows])} · 2d swing ≥5% {100*np.mean([max(r['m2'][0],-r['m2'][1])>=.05 for r in rows]):.0f}%")
+        sl("follow-through grade",lambda r:r["label"])
+        sl("day-1 move vs its usual report move",lambda r:None if r["ratio"] is None else ("<1x" if r["ratio"]<1 else ("1-2x" if r["ratio"]<2 else "2x+")))
+        sl("day-1 move in daily-vol units",lambda r:"<2" if r["rs"]<2 else ("2-4" if r["rs"]<4 else ("4-6" if r["rs"]<6 else "6+")))
+        sl("day-1 close",lambda r:"at the extreme (top 25%)" if r["loc"]>=.75 else ("faded (bottom 40%)" if r["loc"]<=.4 else "mid"))
+        sl("day-1 direction",lambda r:"up" if r["react"]>=0 else "down")
+        sl("year",lambda r:r["yr"])
+        P("[pe ticker] own history, strangle IVx1.3 after day 1 (2-session): "+" | ".join(
+            f"{t} n{len(v)} win {100*np.mean([r[f's{M}'][0]>0 for r in v if r[f's{M}']]):.0f}% avg {np.mean([r[f's{M}'][0] for r in v if r[f's{M}']]):+.0f}%"
+            for t,v in sorted(per.items(),key=lambda kv:-np.mean([r[f's{M}'][0] for r in kv[1] if r[f's{M}']] or [0])) if len([r for r in v if r[f's{M}']])>=8)[:3500])
+        out=[]
+        for t,d in sorted(upcoming,key=lambda x:x[1]):
+            v=[r for r in per.get(t,[]) if r[f"s{M}"]]
+            if not v: out.append(f"{t} {d[5:]} (no history)"); continue
+            out.append(f"{t} {d[5:]} · past {len(v)} · strangle win {100*np.mean([r[f's{M}'][0]>0 for r in v]):.0f}% avg {np.mean([r[f's{M}'][0] for r in v]):+.0f}% · 2d swing ≥5% {100*np.mean([max(r['m2'][0],-r['m2'][1])>=.05 for r in v]):.0f}%")
+        P("[pe calendar next 14d] "+(" | ".join(out) or "no reporters in the universe"))
+        P("[pe] done")
+    except Exception as e:
+        P(f"[pe error] {e!r}")
+    finally:
+        PE_STATE["running"]=False
+
+
+@app.get("/api/backtest/pe/print")
+def api_backtest_pe_print():
+    if PE_STATE["running"] or time.time()-PE_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
+    PE_STATE["last"]=time.time()
+    u="in" if request.args.get("universe")=="in" else "all"
+    threading.Thread(target=print_pe_study,args=(u,),daemon=True,name="bt-pe").start()
     return jsonify({"ok":True,"queued":True})
 
 
