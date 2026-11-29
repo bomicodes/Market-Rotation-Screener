@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.21"
+APP_VERSION = "38.22"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -4438,7 +4438,7 @@ def auth_required():
 def protect_app():
     # v29: the nightly trigger/status endpoints are public but self-limiting
     # (one run per market close, no data returned beyond run status).
-    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print") or request.path.startswith("/static/"):
+    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print") or request.path.startswith("/static/"):
         return None
     if auth_required():
         if request.path.startswith("/api/"):
@@ -8744,6 +8744,178 @@ def api_backtest_pe_print():
     PE_STATE["last"]=time.time()
     u="in" if request.args.get("universe")=="in" else "all"
     threading.Thread(target=print_pe_study,args=(u,),daemon=True,name="bt-pe").start()
+    return jsonify({"ok":True,"queued":True})
+
+
+# ---------------------------------------------------------------------------
+# v38.22 POST-EARNINGS STRANGLES ON REAL OPTION PRICES (2024+)
+# Same day-1 logic and universe as the v38.21 study, but each strangle is priced
+# from Alpaca OPRA daily bars: at the day-1 close, from a strike ladder on the
+# first Friday 6-12 days out (Thursday if a holiday), take the call and the put
+# whose implied delta is nearest 0.25 (both must print that day). Graded with the
+# live lane's own grade_strangle (leg +150%, -35% combined at a close, 2-session
+# time stop; plus a 5-session variant). Spread cost applied as a fixed half-spread
+# each way. Also reports real IV vs the pre-report 20d realized vol. Log only.
+PER_STATE={"running":False,"last":0.0}
+
+
+def _bs_delta_call(S, K, T, sig):
+    from math import log, sqrt, erf
+    if T<=0 or sig<=0: return 1.0 if S>K else 0.0
+    d1=(log(S/K)+.5*sig*sig*T)/(sig*sqrt(T)); return .5*(1+erf(d1/sqrt(2)))
+
+
+def _strike_inc(S):
+    return (0.5,1.0) if S<25 else ((1.0,2.5) if S<100 else ((2.5,5.0) if S<250 else ((5.0,10.0) if S<800 else (10.0,25.0))))
+
+
+def pe_pick_legs(S, T, rows):
+    """Pure. rows: [(sym, 'C'/'P', K, close)]. Returns (call_row, put_row, iv_c, iv_p) nearest 0.25 delta."""
+    best_c=best_p=None
+    for sym,cp,K,px in rows:
+        if not px or px<=0.02: continue
+        if cp=="C":
+            iv=_implied_vol(px,S,K,T)
+            if not iv: continue
+            d=_bs_delta_call(S,K,T,iv); dist=abs(d-.25)
+            if K>S and (best_c is None or dist<best_c[0]): best_c=(dist,(sym,cp,K,px),iv)
+        else:
+            iv=_implied_vol(px+S-K,S,K,T)
+            if not iv: continue
+            d=_bs_delta_call(S,K,T,iv)-1; dist=abs(d+.25)
+            if K<S and (best_p is None or dist<best_p[0]): best_p=(dist,(sym,cp,K,px),iv)
+    if not best_c or not best_p or best_c[0]>.12 or best_p[0]>.12: return None
+    return best_c[1],best_p[1],best_c[2],best_p[2]
+
+
+def _pe_net(pct, h):
+    return ((1+pct/100)*(1-h)/(1+h)-1)*100
+
+
+def print_pe_real():
+    PER_STATE["running"]=True
+    P=lambda x: print(x,flush=True)
+    HS=(0.0,0.025,0.05)
+    try:
+        LST=dict(ROTATION_BT_LIST)
+        for k,v in ROTATION_OOS_LIST.items(): LST[k]=(LST.get(k,"")+" "+v).strip()
+        names=sorted({t for v in LST.values() for t in v.split()})
+        P(f"[per] post-earnings strangles on real OPRA prices · {len(names)} names · day-1 closes since 2024-03 · ~25-delta legs, first Friday 6-12 days out · live grader (leg +150%, -35%, 2-session stop)")
+        today=pd.Timestamp.now().normalize(); end=(pd.Timestamp.now(tz="UTC")-pd.Timedelta(minutes=20)).isoformat().replace("+00:00","Z")
+        recs=[]; miss={"no_raw":0,"no_chain":0,"no_legs":0,"err":0}
+        for t in names:
+            try:
+                df=_yf_download_retry(t,"5y","1d",timeout=20,attempts=2)
+                if df is None or len(df)<300: continue
+                df=df.dropna(subset=["Open","High","Low","Close","Volume"])
+                idx=df.index; h=df["High"].astype(float).values; l=df["Low"].astype(float).values; c=df["Close"].astype(float).values
+                v=df["Volume"].astype(float).values; lr=np.diff(np.log(c),prepend=np.nan)
+                E=_bt_earnings(t)
+                try: E=sorted(set(E)|{pd.Timestamp(x).normalize() for x in (earnings_dates_cached(t) or [])})
+                except Exception: pass
+                ev=[]
+                for e in E:
+                    if e<pd.Timestamp("2024-02-20") or e>=today-pd.Timedelta(days=12): continue
+                    i0=event_session_index(df,e)
+                    if i0 is None or i0<70 or i0>=len(df)-8: continue
+                    i=confirm_day1_index(df,i0)
+                    if idx[i]<pd.Timestamp("2024-03-01"): continue
+                    bv=float(np.nanmean(v[max(0,i-21):i-1])); spk=v[i]/bv if bv>0 else 0
+                    sd=float(np.nanstd(lr[i-22:i-1]))
+                    if not np.isfinite(sd) or sd<=0: continue
+                    prior=[x for x in E if x<e-pd.Timedelta(days=20)]
+                    try: ft=(day1_follow_through(df,None,prior,None,day1_date=str(idx[i])[:10]) or {}).get("label")
+                    except Exception: ft=None
+                    ev.append({"d":pd.Timestamp(idx[i]).normalize(),"spike":spk>=1.5,"rs":abs(c[i]/c[i-1]-1)/sd,"rv":sd*np.sqrt(252),"ft":ft,"react":c[i]/c[i-1]-1})
+                if not ev: continue
+                sb=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/{t}/bars",
+                    {"timeframe":"1Day","start":"2024-02-20T00:00:00Z","end":end,"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":10000,"sort":"asc"},pages=3)
+                raw={pd.Timestamp(b["t"]).tz_convert("America/New_York").normalize().tz_localize(None):float(b["c"]) for b in sb or []}
+                for r in ev:
+                    S=raw.get(r["d"])
+                    if not S: miss["no_raw"]+=1; continue
+                    ex=None
+                    for k in range(6,13):
+                        dd=r["d"]+pd.Timedelta(days=k)
+                        if dd.weekday()==4: ex=dd; break
+                    if ex is None: continue
+                    inc1,inc2=_strike_inc(S); ks=set()
+                    for inc in (inc1,inc2):
+                        for m in np.arange(1.0,1.26,0.01):
+                            ks.add(("C",round(np.ceil(S*m/inc)*inc,2))); ks.add(("P",round(np.floor(S*(2-m)/inc)*inc,2)))
+                    ks=sorted(ks,key=lambda x:(x[0],x[1]))
+                    got={}; T=None
+                    for exd in (ex,ex-pd.Timedelta(days=1)):
+                        syms=[_occ(t,exd,K,cp) for cp,K in ks]
+                        syms=sorted(set(syms))
+                        got={}
+                        for j in range(0,len(syms),90):
+                            ob=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v1beta1/options/bars",
+                                {"symbols":",".join(syms[j:j+90]),"timeframe":"1Day","start":(r["d"]-pd.Timedelta(days=2)).strftime("%Y-%m-%dT00:00:00Z"),
+                                 "end":(exd+pd.Timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z"),"limit":10000,"sort":"asc"},pages=4)
+                            for s_,arr in (ob or {}).items(): got[s_]=arr
+                            time.sleep(0.25)
+                        if got: T=max(1,(exd-r["d"]).days)/365.0; r["exp"]=str(exd.date()); break
+                    if not got: miss["no_chain"]+=1; continue
+                    dstr=str(r["d"].date()); rows=[]
+                    for s_,arr in got.items():
+                        b0=next((b for b in arr if str(b["t"])[:10]==dstr),None)
+                        if not b0: continue
+                        p_=_occ_parse(s_)
+                        if not p_: continue
+                        rows.append((s_,"C" if p_["type"]=="call" else "P",p_["strike"],float(b0["c"])))
+                    pk=pe_pick_legs(S,T,rows)
+                    if not pk: miss["no_legs"]+=1; continue
+                    cr,pr,ivc,ivp=pk
+                    out2=grade_strangle(cr[3],pr[3],got.get(cr[0]),got.get(pr[0]),dstr,2,str((pd.Timestamp(r["exp"])-pd.Timedelta(days=1)).date()))
+                    out5=grade_strangle(cr[3],pr[3],got.get(cr[0]),got.get(pr[0]),dstr,5,str((pd.Timestamp(r["exp"])-pd.Timedelta(days=1)).date()))
+                    if out2.get("status") not in ("win","loss"): continue
+                    r.update(t=t,S=S,cost=round((cr[3]+pr[3])*100),iv=(ivc+ivp)/2,ivr=((ivc+ivp)/2)/r["rv"],o2=out2,o5=out5 if out5.get("status") in ("win","loss") else None)
+                    recs.append(r)
+            except Exception as e:
+                miss["err"]+=1; P(f"[per] {t} error {e!r}"[:160])
+        P(f"[per] priced {len(recs)} strangles · skipped: no raw price {miss['no_raw']}, no option chain {miss['no_chain']}, no ~25-delta pair {miss['no_legs']}, errors {miss['err']}")
+        def summ(rows,key="o2"):
+            rows=[r for r in rows if r.get(key)]
+            if not rows: return "n 0"
+            p=[float(r[key]["pct"]) for r in rows]
+            s=f"n {len(rows)} · win {100*np.mean([x>0 for x in p]):.0f}% · avg {np.mean(p):+.1f}% · median {np.median(p):+.1f}% · leg +150% {100*np.mean([str(r[key].get('exit','')).endswith('+150%') for r in rows]):.0f}%"
+            s+=" · after 2.5%/5% half-spread: "+" / ".join(f"{np.mean([_pe_net(x,hh) for x in p]):+.1f}% ({100*np.mean([_pe_net(x,hh)>0 for x in p]):.0f}%)" for hh in HS[1:])
+            return s
+        P(f"[per all] 2-session stop (live rule): {summ(recs)}")
+        P(f"[per all] 5-session hold: {summ(recs,'o5')}")
+        ivr=[r["ivr"] for r in recs]
+        if ivr: P(f"[per iv] real IV at entry vs pre-report 20d realized vol: median {np.median(ivr):.2f}x · quartiles {np.percentile(ivr,25):.2f} / {np.percentile(ivr,75):.2f} · median strangle cost ${np.median([r['cost'] for r in recs]):.0f}")
+        def sl(name,f,key="o2"):
+            g={}
+            for r in recs:
+                k=f(r)
+                if k is None: continue
+                g.setdefault(k,[]).append(r)
+            for k in sorted(g,key=str): P(f"[per slice] {name}={k}: {summ(g[k],key)}")
+        sl("day-1 move in daily-vol units",lambda r:"a <2" if r["rs"]<2 else ("b 2-4" if r["rs"]<4 else ("c 4-6" if r["rs"]<6 else "d 6+")))
+        sl("day-1 move in daily-vol units (5-session hold)",lambda r:"a <2" if r["rs"]<2 else ("b 2-4" if r["rs"]<4 else ("c 4-6" if r["rs"]<6 else "d 6+")),"o5")
+        sl("volume spike",lambda r:"yes" if r["spike"] else "no")
+        sl("4x+ and spike",lambda r:"yes" if (r["rs"]>=4 and r["spike"]) else "no")
+        sl("follow-through grade",lambda r:r["ft"])
+        sl("real IV vs realized",lambda r:"a <1.0" if r["ivr"]<1 else ("b 1.0-1.3" if r["ivr"]<1.3 else ("c 1.3-1.6" if r["ivr"]<1.6 else "d 1.6+")))
+        sl("day-1 direction",lambda r:"up" if r["react"]>=0 else "down")
+        sl("cost (fits $250 budget)",lambda r:"<=250" if r["cost"]<=250 else ">250")
+        sl("year",lambda r:str(r["d"].year))
+        big=sorted([r for r in recs if r["rs"]>=6],key=lambda r:r["d"])[-25:]
+        P("[per 6x+ recent] "+" | ".join(f"{r['t']} {str(r['d'].date())[2:]} {r['rs']:.1f}x IV {r['ivr']:.1f}x → {r['o2']['pct']:+.0f}% {r['o2'].get('exit','')}" for r in big))
+        P("[per] done")
+    except Exception as e:
+        P(f"[per error] {e!r}")
+    finally:
+        PER_STATE["running"]=False
+
+
+@app.get("/api/backtest/pereal/print")
+def api_backtest_pereal_print():
+    if PER_STATE["running"] or time.time()-PER_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
+    PER_STATE["last"]=time.time()
+    threading.Thread(target=print_pe_real,daemon=True,name="bt-per").start()
     return jsonify({"ok":True,"queued":True})
 
 
