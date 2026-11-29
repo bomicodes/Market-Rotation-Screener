@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.24"
+APP_VERSION = "38.25"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -4438,7 +4438,7 @@ def auth_required():
 def protect_app():
     # v29: the nightly trigger/status endpoints are public but self-limiting
     # (one run per market close, no data returned beyond run status).
-    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print") or request.path.startswith("/static/"):
+    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print") or request.path.startswith("/static/"):
         return None
     if auth_required():
         if request.path.startswith("/api/"):
@@ -9283,6 +9283,154 @@ def api_backtest_pepull_print():
     if PEP_STATE["running"] or time.time()-PEP_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
     PEP_STATE["last"]=time.time()
     threading.Thread(target=print_pe_pull,daemon=True,name="bt-pep").start()
+    return jsonify({"ok":True,"queued":True})
+
+
+# ---------------------------------------------------------------------------
+# v38.25 POST-EARNINGS CONTINUATION CALLS: EXECUTABLE ENTRIES (real OPRA 30-min, 2024+)
+# The user works 9-5 CT and can set limit orders / check near the close. Up day 1 with
+# a volume spike; ~0.30-delta weekly call (first Friday 6-12 days after day 1, picked
+# from the day-1 close chain). Entries:
+#   A330 day 1, the 15:30 ET bar's VWAP, if at 15:30 the stock is up vs the pre-report
+#        close, its low so far held above the prior-day high, and it sits off the high
+#   O2   day 2, the 9:30 bar's VWAP (setup from the day-1 close)
+#   L2   day 2 limit at the day-1 closing premium (fills if a 30-min low trades through)
+#   B330 day 2, the 15:30 bar's VWAP if the stock is above the day-1 close then
+# Exit: half +30%, runner (stop at fill) to the day before expiry. Log only.
+PEX_STATE={"running":False,"last":0.0}
+
+
+def print_pe_exec():
+    PEX_STATE["running"]=True
+    P=lambda x: print(x,flush=True)
+    try:
+        LST=dict(ROTATION_BT_LIST)
+        for k,v in ROTATION_OOS_LIST.items(): LST[k]=(LST.get(k,"")+" "+v).strip()
+        names=sorted({t for v in LST.values() for t in v.split()})
+        P(f"[pex] continuation calls, executable entries · real OPRA 30-min · {len(names)} names · since 2024-03")
+        today=pd.Timestamp.now().normalize(); end=(pd.Timestamp.now(tz="UTC")-pd.Timedelta(minutes=20)).isoformat().replace("+00:00","Z")
+        recs=[]; miss={"no_chain":0,"err":0}
+        def fetch(syms,start,stop_,tf="1Day"):
+            got={}
+            for j in range(0,len(syms),90):
+                ob=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v1beta1/options/bars",
+                    {"symbols":",".join(syms[j:j+90]),"timeframe":tf,"start":start.strftime("%Y-%m-%dT00:00:00Z"),"end":stop_.strftime("%Y-%m-%dT00:00:00Z"),"limit":10000,"sort":"asc"},pages=4)
+                for s_,arr in (ob or {}).items(): got[s_]=arr
+                time.sleep(0.25)
+            return got
+        def px_on(arr,dstr):
+            b=next((b for b in arr or [] if str(b["t"])[:10]==dstr),None); return float(b["c"]) if b else None
+        def bar_at(bars,day,hh,mm):
+            return next((b for b in bars if b[0].date()==day and (b[0].hour,b[0].minute)==(hh,mm)),None)
+        def run(fill,fill_t,o30,daily,exb,up=True):
+            rest=[x for x in o30 if x[0]>fill_t and x[0].date()==fill_t.date()]
+            fd=str(fill_t.date())
+            synth={"t":fd,"h":max([x[2] for x in rest],default=fill),"c":(rest[-1][4] if rest else fill)}
+            return leg_replay_stock_stop([synth]+[b for b in daily if str(b["t"])[:10]>fd],fill,exb,{},None,up)
+        for t in names:
+            try:
+                df=_yf_download_retry(t,"5y","1d",timeout=20,attempts=2)
+                if df is None or len(df)<300: continue
+                df=df.dropna(subset=["Open","High","Low","Close","Volume"])
+                idx=df.index; v=df["Volume"].astype(float).values
+                E=_bt_earnings(t)
+                try: E=sorted(set(E)|{pd.Timestamp(x).normalize() for x in (earnings_dates_cached(t) or [])})
+                except Exception: pass
+                ev=[]
+                for e in E:
+                    if e<pd.Timestamp("2024-02-20") or e>=today-pd.Timedelta(days=14): continue
+                    i0=event_session_index(df,e)
+                    if i0 is None or i0<70 or i0>=len(df)-9: continue
+                    i=confirm_day1_index(df,i0)
+                    if idx[i]<pd.Timestamp("2024-03-01"): continue
+                    bv=float(np.nanmean(v[max(0,i-21):i-1]))
+                    if bv<=0 or v[i]/bv<1.5: continue
+                    ev.append((pd.Timestamp(idx[i-1]).normalize(),pd.Timestamp(idx[i]).normalize(),pd.Timestamp(idx[i+1]).normalize()))
+                if not ev: continue
+                sb=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/{t}/bars",
+                    {"timeframe":"1Day","start":"2024-02-01T00:00:00Z","end":end,"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":10000,"sort":"asc"},pages=3)
+                rb={pd.Timestamp(b["t"]).tz_convert("America/New_York").normalize().tz_localize(None):b for b in sb or []}
+                for d0,d1,d2 in ev:
+                    if d0 not in rb or d1 not in rb or d2 not in rb: continue
+                    b0,b1=rb[d0],rb[d1]; S0=float(b0["c"]); ph=float(b0["h"])
+                    h1,l1,c1=(float(b1[x]) for x in "hlc")
+                    if c1<S0: continue                                   # calls only: up day 1
+                    loc=(c1-l1)/max(h1-l1,1e-9); held=l1>ph*1.005
+                    setup=held and loc<.75
+                    ds1=str(d1.date())
+                    ex=next((d1+pd.Timedelta(days=k) for k in range(6,13) if (d1+pd.Timedelta(days=k)).weekday()==4),None)
+                    got=None
+                    for exd in (ex,ex-pd.Timedelta(days=1)):
+                        inc1,inc2=_strike_inc(c1); ks=set()
+                        for inc in (inc1,inc2):
+                            for m in np.arange(1.0,1.121,0.01): ks.add(round(np.round(c1*m/inc)*inc,2))
+                        got=fetch(sorted({_occ(t,exd,K,"C") for K in ks}),d1-pd.Timedelta(days=1),exd+pd.Timedelta(days=1))
+                        if got: exb=str((exd-pd.Timedelta(days=1)).date()); T=max(1,(exd-d1).days)/365.0; break
+                    if not got: miss["no_chain"]+=1; continue
+                    legs=[]
+                    for s_,arr in got.items():
+                        p_=_occ_parse(s_); px=px_on(arr,ds1)
+                        if not p_ or not px or px<=0.03: continue
+                        iv=_iv_any("C",px,c1,p_["strike"],T)
+                        if iv: legs.append((s_,p_["strike"],px,_bs_delta_call(c1,p_["strike"],T,iv)))
+                    if not legs: miss["no_chain"]+=1; continue
+                    L=min(legs,key=lambda x:abs(x[3]-.30))
+                    if abs(L[3]-.30)>.12: miss["no_chain"]+=1; continue
+                    daily=got.get(L[0]) or []
+                    s30=_rth(_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/{t}/bars",
+                        {"timeframe":"30Min","start":d1.strftime("%Y-%m-%dT00:00:00Z"),"end":(d2+pd.Timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z"),"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":1000,"sort":"asc"},pages=1))
+                    o30=_rth(fetch([L[0]],d1,d2+pd.Timedelta(days=1),"30Min").get(L[0]) or [])
+                    if not s30 or not o30: continue
+                    out={}
+                    # A330
+                    sb1=[b for b in s30 if b[0].date()==d1.date() and (b[0].hour,b[0].minute)<(15,30)]
+                    sa=bar_at(s30,d1.date(),15,30); oa=bar_at(o30,d1.date(),15,30)
+                    if sb1 and sa and oa:
+                        hi_=max(b[2] for b in sb1); lo_=min(b[3] for b in sb1); px_=sa[1]
+                        if px_>S0 and lo_>ph*1.005 and (px_-lo_)/max(hi_-lo_,1e-9)<.75:
+                            out["A330"]=run(oa[5],oa[0],o30,daily,exb)
+                    # O2 and L2 (setup known at the day-1 close)
+                    if setup:
+                        oo=bar_at(o30,d2.date(),9,30)
+                        if oo: out["O2"]=run(oo[5],oo[0],o30,daily,exb)
+                        lim=L[2]; fb=next((b for b in o30 if b[0].date()==d2.date() and b[3]<=lim),None)
+                        out["L2fill"]=bool(fb)
+                        if fb: out["L2"]=run(lim,fb[0],o30,daily,exb)
+                        out["D1"]=run(L[2],pd.Timestamp(f"{ds1} 15:59",tz="America/New_York"),[],daily,exb)
+                    # B330
+                    sb2=bar_at(s30,d2.date(),15,30); ob2=bar_at(o30,d2.date(),15,30)
+                    if sb2 and ob2 and sb2[1]>c1:
+                        out["B330"]=run(ob2[5],ob2[0],o30,daily,exb)
+                        if setup: out["B330s"]=out["B330"]
+                    recs.append({"t":t,"d":d1,"setup":setup,"out":out,"year":d1.year})
+            except Exception as e:
+                miss["err"]+=1; P(f"[pex] {t} error {e!r}"[:160])
+        P(f"[pex] {len(recs)} up-day reports with a priced call · setups (held above the prior high, closed off the high) {sum(r['setup'] for r in recs)} · skipped no chain {miss['no_chain']}, errors {miss['err']}")
+        def summ(key,rows=None):
+            rows=recs if rows is None else rows
+            p=[r["out"][key] for r in rows if r["out"].get(key) is not None]
+            if len(p)<5: return f"n {len(p)}"
+            return f"n {len(p)} · win {100*np.mean([x>0 for x in p]):.0f}% · avg {np.mean(p):+.1f}% · median {np.median(p):+.1f}% · net {np.mean([_pe_net(x,.025) for x in p]):+.1f}%"
+        lab={"D1":"day-1 close (reference)","A330":"day 1 at 3:30 ET (late-day check)","O2":"day 2 at the open","L2":"day 2 limit at the day-1 closing premium",
+             "B330":"day 2 at 3:30 ET if green vs day 1 (all up days)","B330s":"day 2 at 3:30 ET if green (setups only)"}
+        for k in ("D1","A330","O2","L2","B330","B330s"):
+            P(f"[pex all] {lab[k]}: {summ(k)}")
+            for y in sorted({r['year'] for r in recs}):
+                P(f"[pex year] {lab[k]} {y}: {summ(k,[r for r in recs if r['year']==y])}")
+        sr=[r for r in recs if r["setup"]]
+        if sr: P(f"[pex] day-2 limit at the day-1 closing premium filled on {100*np.mean([r['out'].get('L2fill',False) for r in sr]):.0f}% of setups")
+        P("[pex] done")
+    except Exception as e:
+        P(f"[pex error] {e!r}")
+    finally:
+        PEX_STATE["running"]=False
+
+
+@app.get("/api/backtest/peexec/print")
+def api_backtest_peexec_print():
+    if PEX_STATE["running"] or time.time()-PEX_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
+    PEX_STATE["last"]=time.time()
+    threading.Thread(target=print_pe_exec,daemon=True,name="bt-pex").start()
     return jsonify({"ok":True,"queued":True})
 
 

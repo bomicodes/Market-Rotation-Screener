@@ -1,3 +1,6 @@
+v38.25
+- Post-earnings continuation calls, executable entries on real OPRA 30-min bars (/api/backtest/peexec/print, workflow kind=peexec): day-1 3:30 ET, day-2 open, day-2 limit at the day-1 closing premium, day-2 3:30 ET if green. Server log only.
+
 v38.24
 - Post-earnings pullback -> next-day reversal test on real OPRA (/api/backtest/pepull/print, workflow kind=pepull): entries at the day-1 close, the day-2 close (if confirmed) and a day-2 buy-stop past the day-1 extreme (30-min bars), with and without a day-1 low stock stop; slices by support touched, close location and year. Server log only.
 
