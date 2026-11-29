@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.15"
+APP_VERSION = "38.16"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -7327,6 +7327,17 @@ def _rotation_core_score(z):
     return sc
 
 
+def _rotation_setup_score(z):
+    """Pure. The setup without the earnings points: FTFC 3 + quiet volume 1 + weak breadth 1 + uncrowded calls 1.
+    Tier 'A' = 4+ for a strong setup with no fresh report (A+ still requires the tier score)."""
+    sc=0
+    if z.get("ftfc_full"): sc+=3
+    if z.get("ud") is not None and z["ud"]<=ROT_UD_QUIET: sc+=1
+    if z.get("weak_breadth"): sc+=1
+    if z.get("cp5") is not None and z["cp5"]<=ROT_CP_UNCROWDED: sc+=1
+    return sc
+
+
 def _rotation_rank_score(z):
     """Pure. FTFC full 3, post-earnings 2, quiet 20d volume 1, uncrowded calls 1, weak breadth 1."""
     sc=1 if z.get("weak_breadth") else 0
@@ -7467,7 +7478,8 @@ def rotation_strat_payload(budget=250, top=8, weekly=True):
             z.update(ea)
             if ea.get("earnings_action")=="skip":
                 rejected.append({"ticker":t,"reason":f"earnings {z.get('next_earnings')} too close to sell before"}); continue
-            z["core_score"]=_rotation_core_score(z); z["tier"]="A+" if z["core_score"]>=ROT_APLUS else "watch"
+            z["core_score"]=_rotation_core_score(z); z["setup_score"]=_rotation_setup_score(z)
+            z["tier"]="A+" if z["core_score"]>=ROT_APLUS else ("A" if z["setup_score"]>=ROT_APLUS else "watch")
             rows.append(z); per_mode[z.get("mode","leader")]=per_mode.get(z.get("mode","leader"),0)+1
         except Exception as e:
             rejected.append({"ticker":t,"reason":str(e)[:80]})
@@ -7475,7 +7487,7 @@ def rotation_strat_payload(budget=250, top=8, weekly=True):
             if NIGHTLY.get("running"):
                 try: _nightly_free_memory(("visible-","alpaca-intraday","alpaca-hour","yf-","chart-","strat-","options-scan","options-v"))
                 except Exception: pass
-    rows.sort(key=lambda z:(z.get("mode")!="leader",z.get("tier")!="A+",-(z.get("rank_score") or 0),-(z.get("ftfc_count") or 0),-z["sector_vs_spy_20d"]))
+    rows.sort(key=lambda z:(z.get("mode")!="leader",{"A+":0,"A":1}.get(z.get("tier"),2),-(z.get("rank_score") or 0),-(z.get("ftfc_count") or 0),-z["sector_vs_spy_20d"]))
     return {"available":True,"rows":rows,"candidates":len(cands),"scanned":seen,"rejected":rejected[:15],"weekly":weekly,"breadth":breadth,"weak_breadth":weak,
             "rules":"Leader (beats its SPDR sector, above the 50-day) in a sector beating SPY and improving; weekly candle green; "
                     "STRAT 2U-1 inside bar or failed 2D on the latest bar. Buy-stop over the signal high for the next session only, "
@@ -7508,7 +7520,7 @@ def rotation_strat_log_rows(payload, date, regime=None):
                      "regime":regime,"parent":z.get("parent"),"signal":z.get("signal"),"half_at":z.get("half_at"),"logged_by":"nightly",
                      "flow_bias":(z.get("flow") or {}).get("bias"),"flow_score":(z.get("flow") or {}).get("score"),
                      "days_to_earnings":z.get("days_to_earnings"),"earnings_in_hold":z.get("earnings_in_hold"),
-                     "max_hold":z.get("max_hold") or 15,"sell_by":z.get("sell_by"),"ftfc_full":z.get("ftfc_full"),"vp_room_r":z.get("vp_room_r"),"rank_score":z.get("rank_score"),"core_score":z.get("core_score"),"tier":z.get("tier"),"mode":z.get("mode"),"breadth":z.get("breadth"),"earn_bucket":z.get("earn_bucket"),"ud":z.get("ud"),"cp5":z.get("cp5"),
+                     "max_hold":z.get("max_hold") or 15,"sell_by":z.get("sell_by"),"ftfc_full":z.get("ftfc_full"),"vp_room_r":z.get("vp_room_r"),"rank_score":z.get("rank_score"),"core_score":z.get("core_score"),"setup_score":z.get("setup_score"),"tier":z.get("tier"),"mode":z.get("mode"),"breadth":z.get("breadth"),"earn_bucket":z.get("earn_bucket"),"ud":z.get("ud"),"cp5":z.get("cp5"),
                      "weekly_pick":z.get("weekly_pick"),"event_ahead":z.get("event_ahead"),"call_wall":z.get("call_wall"),"call_wall_r":z.get("call_wall_r"),"put_wall":z.get("put_wall"),
                      "contract":{"label":_contract_label(zz),"cost":zz.get("cost"),"entry_premium":zz.get("entry_premium"),"symbol":(zz.get("leg") or {}).get("symbol")} if zz else None})
     return rows
@@ -7541,7 +7553,7 @@ def _weekly_label(z):
 def rotation_strat_lines(payload):
     rows=(payload or {}).get("rows") or []
     br=(payload or {}).get("breadth")
-    head=f"[digest rotation] breadth {int(100*br)}% of the universe above the 50-day{' (weak: +1 to every setup)' if (payload or {}).get('weak_breadth') else ''} · A+ = score 4+ (trade these), watch = the rest" if br is not None else None
+    head=f"[digest rotation] breadth {int(100*br)}% of the universe above the 50-day{' (weak: +1 to every setup)' if (payload or {}).get('weak_breadth') else ''} · A+ = tier score 4+ · A = setup score 4+ without earnings · watch = the rest" if br is not None else None
     if not rows: return ([head] if head else [])+[f"[digest rotation] no setups tonight ({(payload or {}).get('candidates',0)} signals, {(payload or {}).get('scanned',0)} stocks scanned)"]
     out=[head] if head else []
     for mode,tag in (("leader","rotation"),("laggard","laggard")):
@@ -7551,7 +7563,7 @@ def rotation_strat_lines(payload):
                 f"{z.get('tier','watch').upper()} {z['ticker']} ({z['parent']} {z.get('sector_vs_spy_20d'):+}% vs SPY, stock {z.get('rs_vs_sector_20d'):+}% vs sector) {z['signal']} · {_ftfc_label(z)} · {_room_label(z)} · buy-stop {z['entry']} stop {z['stop']} half {z['half_at']} tgt {z['target']} · {_dg_plan(z.get('entry_plan')).split(' · ')[-1]}"
                 f" · flow: {(z.get('flow') or {}).get('read')} (score {(z.get('flow') or {}).get('score')}, {(z.get('flow') or {}).get('bias')})"
                 f" · earnings {z.get('next_earnings')} ({z.get('days_to_earnings')}d){(' · SELL BY '+str(z.get('sell_by'))+' close') if z.get('sell_by') else ''}"
-                f" · score {z.get('rank_score')} (tier score {z.get('core_score')}: {', '.join(z.get('reasons') or []) or 'no extras'})"
+                f" · tier score {z.get('core_score')} · setup score (no earnings) {z.get('setup_score')} ({', '.join(z.get('reasons') or []) or 'no extras'})"
                 f"{_weekly_label(z)}{(' · EVENT '+z['event_ahead']['label']+' '+z['event_ahead']['date']) if z.get('event_ahead') else ''}"
                 for z in rr[k:k+2]))
     return out
@@ -7787,6 +7799,18 @@ def print_rotation_backtest():
             yy=[z for z in L if (z.get("sig") or "").startswith(str(yr))]
             a=[z["pnl"] for z in yy if z["rank"] is not None and z["rank"]<=2]; b=[z["pnl"] for z in yy if z["rank"] is not None and z["rank"]>=3]
             if a and b: P(f"[r6 by year] {yr}: rank 1-2 win {100*np.mean([x>0 for x in a]):.0f}% (n {len(a)}) · rank 3+ win {100*np.mean([x>0 for x in b]):.0f}% (n {len(b)})")
+        for z in L:
+            z["setup"]=3*bool(z.get("ftfc"))+(1 if z.get("ud") is not None and z["ud"]<=1.4 else 0)+(1 if z.get("breadth") is not None and z["breadth"]<=0.6 else 0)
+            z["tier"]=_score_nocp(z)+(1 if z.get("breadth") is not None and z["breadth"]<=0.6 else 0)
+        line("r7 setup","leaders setup score (no earnings) 0-2",[z for z in L if z["setup"]<=2])
+        line("r7 setup","leaders setup score 3",[z for z in L if z["setup"]==3])
+        line("r7 setup","leaders setup score 4+",[z for z in L if z["setup"]>=4])
+        line("r7 setup","leaders setup score 4+ with NO fresh earnings",[z for z in L if z["setup"]>=4 and z.get("eb")!="post"])
+        line("r7 setup","leaders tier score 4+ (with earnings, incl. weak breadth)",[z for z in L if z["tier"]>=4])
+        line("r7 setup","leaders tier 4+ OR setup 4+",[z for z in L if z["tier"]>=4 or z["setup"]>=4])
+        G2=[z for z in trades if z["mode"]=="laggard"]
+        for z in G2: z["setup"]=3*bool(z.get("ftfc"))+(1 if z.get("ud") is not None and z["ud"]<=1.4 else 0)+(1 if z.get("breadth") is not None and z["breadth"]<=0.6 else 0)
+        line("r7 setup","laggards setup score 0-1",[z for z in G2 if z["setup"]<=1]); line("r7 setup","laggards setup score 2+",[z for z in G2 if z["setup"]>=2])
         line("r6 combo","leaders A+ & SPY above 50d",[z for z in L if z["score"]>=5 and z["spy50"]])
         line("r6 combo","leaders A+ & SPY above 50d & sector rank 1-4",[z for z in L if z["score"]>=5 and z["spy50"] and (z["rank"] or 9)<=4])
         line("r6 combo","leaders score>=4 & SPY above 50d",[z for z in L if z["score"]>=4 and z["spy50"]])
