@@ -675,6 +675,7 @@ def test_v3815_tier_and_laggard_signal():
     import app as A, pandas as pd, numpy as np
     assert A._rotation_core_score({"ftfc_full":True,"weak_breadth":True})==4
     assert A._rotation_core_score({"ftfc_full":True})==3
+    assert A._rotation_core_score({"ftfc_full":True,"earn_bucket":"post"})==4
     z={"weekly_pick":{"expiration":"2026-12-11","strike":24.0,"mid":0.6,"cost":60,"base_hit_at":0.78,"base_hit_pct":30,"plan":"all"}}
     assert "sell ALL" in A._weekly_label(z)
     n=120; idx=pd.bdate_range("2026-01-01",periods=n)

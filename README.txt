@@ -1,3 +1,6 @@
+v38.18 — after the out-of-sample test: leaders A+ = score 4+ (FTFC 3, quiet volume 1, weak breadth 1, uncrowded calls 1,
+fresh earnings 1 instead of 2); laggards have no grade (all equal, sell all at +30%).
+
 v38.17 — out-of-sample universe (ROTATION_OOS_LIST, ~120 liquid S&P 500 names never used for tuning) for the stock and
 options backtests (?universe=oos; workflow kind rotation_oos / options_oos), with A+/A/watch tier splits.
 
