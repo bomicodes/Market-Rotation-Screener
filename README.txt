@@ -1,3 +1,6 @@
+v38.27
+- Executable-entry test mirrored for puts (workflow kind=peexec_puts): down day 1, bounce held below the prior-day low, off the low; ~0.30-delta weekly put.
+
 v38.26
 - Live lane: post-earnings continuation calls. Late-day scan at ~15:00 ET on trading days (watchdog; also GET /api/pe-cont/print): day-1 names that are up vs the pre-report close, low held above the prior-day high, off the high, volume >=1.2x a normal day by 3 pm; ~0.30-delta weekly call (first Friday 6-12 days out); plan half at +30%, runner stop at fill, out the day before expiry. KV pe-cont-latest / pe-cont-log, Render log [pe-late], nightly grading, digest [digest pe-cont], Tonight panel. /api/pe-cont.
 

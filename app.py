@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.26"
+APP_VERSION = "38.27"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -9300,14 +9300,14 @@ def api_backtest_pepull_print():
 PEX_STATE={"running":False,"last":0.0}
 
 
-def print_pe_exec():
+def print_pe_exec(side="C"):
     PEX_STATE["running"]=True
     P=lambda x: print(x,flush=True)
     try:
         LST=dict(ROTATION_BT_LIST)
         for k,v in ROTATION_OOS_LIST.items(): LST[k]=(LST.get(k,"")+" "+v).strip()
         names=sorted({t for v in LST.values() for t in v.split()})
-        P(f"[pex] continuation calls, executable entries · real OPRA 30-min · {len(names)} names · since 2024-03")
+        P(f"[pex{side}] continuation {'calls' if side=='C' else 'puts'}, executable entries · real OPRA 30-min · {len(names)} names · since 2024-03")
         today=pd.Timestamp.now().normalize(); end=(pd.Timestamp.now(tz="UTC")-pd.Timedelta(minutes=20)).isoformat().replace("+00:00","Z")
         recs=[]; miss={"no_chain":0,"err":0}
         def fetch(syms,start,stop_,tf="1Day"):
@@ -9352,10 +9352,11 @@ def print_pe_exec():
                 rb={pd.Timestamp(b["t"]).tz_convert("America/New_York").normalize().tz_localize(None):b for b in sb or []}
                 for d0,d1,d2 in ev:
                     if d0 not in rb or d1 not in rb or d2 not in rb: continue
-                    b0,b1=rb[d0],rb[d1]; S0=float(b0["c"]); ph=float(b0["h"])
+                    b0,b1=rb[d0],rb[d1]; S0=float(b0["c"]); ph=float(b0["h"]); pl=float(b0["l"])
                     h1,l1,c1=(float(b1[x]) for x in "hlc")
-                    if c1<S0: continue                                   # calls only: up day 1
-                    loc=(c1-l1)/max(h1-l1,1e-9); held=l1>ph*1.005
+                    if (side=="C" and c1<S0) or (side=="P" and c1>=S0): continue
+                    if side=="C": loc=(c1-l1)/max(h1-l1,1e-9); held=l1>ph*1.005
+                    else: loc=(h1-c1)/max(h1-l1,1e-9); held=h1<pl*0.995
                     setup=held and loc<.75
                     ds1=str(d1.date())
                     ex=next((d1+pd.Timedelta(days=k) for k in range(6,13) if (d1+pd.Timedelta(days=k)).weekday()==4),None)
@@ -9363,16 +9364,17 @@ def print_pe_exec():
                     for exd in (ex,ex-pd.Timedelta(days=1)):
                         inc1,inc2=_strike_inc(c1); ks=set()
                         for inc in (inc1,inc2):
-                            for m in np.arange(1.0,1.121,0.01): ks.add(round(np.round(c1*m/inc)*inc,2))
-                        got=fetch(sorted({_occ(t,exd,K,"C") for K in ks}),d1-pd.Timedelta(days=1),exd+pd.Timedelta(days=1))
+                            for m in np.arange(1.0,1.121,0.01): ks.add(round(np.round(c1*(m if side=="C" else 2-m)/inc)*inc,2))
+                        got=fetch(sorted({_occ(t,exd,K,side) for K in ks}),d1-pd.Timedelta(days=1),exd+pd.Timedelta(days=1))
                         if got: exb=str((exd-pd.Timedelta(days=1)).date()); T=max(1,(exd-d1).days)/365.0; break
                     if not got: miss["no_chain"]+=1; continue
                     legs=[]
                     for s_,arr in got.items():
                         p_=_occ_parse(s_); px=px_on(arr,ds1)
                         if not p_ or not px or px<=0.03: continue
-                        iv=_iv_any("C",px,c1,p_["strike"],T)
-                        if iv: legs.append((s_,p_["strike"],px,_bs_delta_call(c1,p_["strike"],T,iv)))
+                        iv=_iv_any(side,px,c1,p_["strike"],T)
+                        if iv:
+                            dl=_bs_delta_call(c1,p_["strike"],T,iv); legs.append((s_,p_["strike"],px,dl if side=="C" else 1-dl))
                     if not legs: miss["no_chain"]+=1; continue
                     L=min(legs,key=lambda x:abs(x[3]-.30))
                     if abs(L[3]-.30)>.12: miss["no_chain"]+=1; continue
@@ -9387,7 +9389,8 @@ def print_pe_exec():
                     sa=bar_at(s30,d1.date(),15,30); oa=bar_at(o30,d1.date(),15,30)
                     if sb1 and sa and oa:
                         hi_=max(b[2] for b in sb1); lo_=min(b[3] for b in sb1); px_=sa[1]
-                        if px_>S0 and lo_>ph*1.005 and (px_-lo_)/max(hi_-lo_,1e-9)<.75:
+                        okA=(px_>S0 and lo_>ph*1.005 and (px_-lo_)/max(hi_-lo_,1e-9)<.75) if side=="C" else (px_<S0 and hi_<pl*0.995 and (hi_-px_)/max(hi_-lo_,1e-9)<.75)
+                        if okA:
                             out["A330"]=run(oa[5],oa[0],o30,daily,exb)
                     # O2 and L2 (setup known at the day-1 close)
                     if setup:
@@ -9399,13 +9402,13 @@ def print_pe_exec():
                         out["D1"]=run(L[2],pd.Timestamp(f"{ds1} 15:59",tz="America/New_York"),[],daily,exb)
                     # B330
                     sb2=bar_at(s30,d2.date(),15,30); ob2=bar_at(o30,d2.date(),15,30)
-                    if sb2 and ob2 and sb2[1]>c1:
+                    if sb2 and ob2 and ((sb2[1]>c1) if side=="C" else (sb2[1]<c1)):
                         out["B330"]=run(ob2[5],ob2[0],o30,daily,exb)
                         if setup: out["B330s"]=out["B330"]
                     recs.append({"t":t,"d":d1,"setup":setup,"out":out,"year":d1.year})
             except Exception as e:
-                miss["err"]+=1; P(f"[pex] {t} error {e!r}"[:160])
-        P(f"[pex] {len(recs)} up-day reports with a priced call · setups (held above the prior high, closed off the high) {sum(r['setup'] for r in recs)} · skipped no chain {miss['no_chain']}, errors {miss['err']}")
+                miss["err"]+=1; P(f"[pex{side}] {t} error {e!r}"[:160])
+        P(f"[pex{side}] {len(recs)} day-1 reports with a priced call · setups (held above the prior high, closed off the high) {sum(r['setup'] for r in recs)} · skipped no chain {miss['no_chain']}, errors {miss['err']}")
         def summ(key,rows=None):
             rows=recs if rows is None else rows
             p=[r["out"][key] for r in rows if r["out"].get(key) is not None]
@@ -9414,12 +9417,12 @@ def print_pe_exec():
         lab={"D1":"day-1 close (reference)","A330":"day 1 at 3:30 ET (late-day check)","O2":"day 2 at the open","L2":"day 2 limit at the day-1 closing premium",
              "B330":"day 2 at 3:30 ET if green vs day 1 (all up days)","B330s":"day 2 at 3:30 ET if green (setups only)"}
         for k in ("D1","A330","O2","L2","B330","B330s"):
-            P(f"[pex all] {lab[k]}: {summ(k)}")
+            P(f"[pex{side} all] {lab[k]}: {summ(k)}")
             for y in sorted({r['year'] for r in recs}):
-                P(f"[pex year] {lab[k]} {y}: {summ(k,[r for r in recs if r['year']==y])}")
+                P(f"[pex{side} year] {lab[k]} {y}: {summ(k,[r for r in recs if r['year']==y])}")
         sr=[r for r in recs if r["setup"]]
-        if sr: P(f"[pex] day-2 limit at the day-1 closing premium filled on {100*np.mean([r['out'].get('L2fill',False) for r in sr]):.0f}% of setups")
-        P("[pex] done")
+        if sr: P(f"[pex{side}] day-2 limit at the day-1 closing premium filled on {100*np.mean([r['out'].get('L2fill',False) for r in sr]):.0f}% of setups")
+        P(f"[pex{side}] done")
     except Exception as e:
         P(f"[pex error] {e!r}")
     finally:
@@ -9430,7 +9433,7 @@ def print_pe_exec():
 def api_backtest_peexec_print():
     if PEX_STATE["running"] or time.time()-PEX_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
     PEX_STATE["last"]=time.time()
-    threading.Thread(target=print_pe_exec,daemon=True,name="bt-pex").start()
+    threading.Thread(target=print_pe_exec,args=("P" if request.args.get("side")=="P" else "C",),daemon=True,name="bt-pex").start()
     return jsonify({"ok":True,"queued":True})
 
 
