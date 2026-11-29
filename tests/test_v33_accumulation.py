@@ -706,3 +706,16 @@ def test_pe_strangle_replay_time_stop_loses_on_flat_stock():
     c=np.array([100.0]*12); h=c+0.2; l=c-0.2
     out=app.pe_strangle_replay(h,l,c,3,0.30,tstop=2)
     assert out is not None and out[1] in ("time","stop") and out[0]<0
+
+
+def test_pe_pick_legs_picks_otm_25_delta_pair():
+    import app
+    S,T=100.0,7/365
+    rows=[]
+    for K in range(90,111):
+        rows.append((f"C{K}","C",float(K),app._bs_call(S,K,T,0.4,0.045)))
+        p=app._bs_call(S,K,T,0.4,0.045)-S+K
+        rows.append((f"P{K}","P",float(K),max(p,0.01)))
+    pk=app.pe_pick_legs(S,T,rows)
+    assert pk is not None and pk[0][2]>S and pk[1][2]<S
+    assert 0.3<pk[2]<0.5

@@ -1,3 +1,6 @@
+v38.22
+- Post-earnings strangles on real OPRA prices since 2024 (/api/backtest/pereal/print, workflow kind=pereal): ~25-delta legs picked by implied delta from a strike ladder at the day-1 close, graded with the live grade_strangle; spread sensitivity, real IV vs realized vol, slices by day-1 move size, spike, grade, cost. Server log only.
+
 v38.21
 - Post-earnings move study (/api/backtest/pe/print, workflow kind=pe): calendar-vs-volume-spike check, moves after the day-1 close vs normal days, modeled 1-week 25-delta strangle with the lane's rules at three IV assumptions, slices by follow-through grade / day-1 size / close, per-ticker history, and the next 14 days of reporters. Server log only.
 
