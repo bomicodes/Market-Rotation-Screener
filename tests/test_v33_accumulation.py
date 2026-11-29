@@ -759,3 +759,10 @@ def test_pe_cont_check_pass_and_fail():
     assert not app.pe_cont_check(100,102,110,104,109.5,3e6,1e6)[0] # pinned at the high
     assert not app.pe_cont_check(100,102,110,104,107,1e6,1e6)[0]   # no volume spike
     assert not app.pe_cont_check(100,102,110,104,99,3e6,1e6)[0]    # down
+
+
+def test_leg_replay_simple():
+    import app
+    days=[{"t":"2026-01-05","h":1.2,"c":1.1},{"t":"2026-01-06","h":1.6,"c":1.5}]
+    assert app.leg_replay_simple(days,1.0,"2026-01-09",.5)==50.0
+    assert abs(app.leg_replay_simple(days,1.0,"2026-01-05",.5)-10.0)<1e-6

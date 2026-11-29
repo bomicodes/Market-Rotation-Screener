@@ -1,3 +1,6 @@
+v38.28
+- Post-earnings strangle test with the late-day entry and per-leg base-hit exits (workflow kind=pestr), vs the single leg in the day-1 direction. Server log only.
+
 v38.27
 - Executable-entry test mirrored for puts (workflow kind=peexec_puts): down day 1, bounce held below the prior-day low, off the low; ~0.30-delta weekly put.
 

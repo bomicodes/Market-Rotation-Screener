@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.27"
+APP_VERSION = "38.28"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -4438,7 +4438,7 @@ def auth_required():
 def protect_app():
     # v29: the nightly trigger/status endpoints are public but self-limiting
     # (one run per market close, no data returned beyond run status).
-    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print", "/api/pe-cont/print") or request.path.startswith("/static/"):
+    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print", "/api/pe-cont/print", "/api/backtest/pestr/print") or request.path.startswith("/static/"):
         return None
     if auth_required():
         if request.path.startswith("/api/"):
@@ -9570,6 +9570,159 @@ def pe_cont_record():
     cl=[x for x in log if (x.get("outcome") or {}).get("status")=="closed" and x["outcome"].get("pct") is not None]
     return {"logged":len(log),"closed":len(cl),"wins":sum(1 for x in cl if x["outcome"]["pct"]>0),
             "avg_pct":round(float(np.mean([x["outcome"]["pct"] for x in cl])),1) if cl else None,"recent":list(reversed(log))[:12]}
+
+
+# ---------------------------------------------------------------------------
+# v38.28 POST-EARNINGS STRANGLE, LATE-DAY ENTRY + BASE-HIT EXITS (real OPRA, 2024+)
+# User (11/29): the play is a strangle -- calls or puts, whichever side moves.
+# Day 1 with a volume spike; at the 15:30 ET bar buy a ~0.30-delta call and a
+# ~0.30-delta put (first Friday 6-12 days out), 30-min VWAP fills. Each leg managed
+# on its own. Exits: (1) half +30% + runner (stop at fill) to expiry-1;
+# (2) leg all out at +50%, else to expiry-1; (3) leg all out at +100%, else to expiry-1;
+# (4) the old lane rule (+150% leg, -35% combined, 2 sessions). Compared with the single
+# leg in the day-1 direction. Log only.
+PSE_STATE={"running":False,"last":0.0}
+
+
+def leg_replay_simple(days, entry, exit_by, tp):
+    """Pure: all out at +tp on a day's high, else the close on/after exit_by (or the last bar)."""
+    if entry<=0 or not days: return None
+    last=entry
+    for b in days:
+        d=str(b["t"])[:10]; last=float(b["c"])
+        if float(b["h"])>=entry*(1+tp): return tp*100
+        if d>=str(exit_by)[:10]: return (last/entry-1)*100
+    return (last/entry-1)*100
+
+
+def print_pe_strangle_exec():
+    PSE_STATE["running"]=True
+    P=lambda x: print(x,flush=True)
+    try:
+        LST=dict(ROTATION_BT_LIST)
+        for k,v in ROTATION_OOS_LIST.items(): LST[k]=(LST.get(k,"")+" "+v).strip()
+        names=sorted({t for v in LST.values() for t in v.split()})
+        P(f"[pse] post-earnings strangle, 3:30 ET day-1 entry, per-leg exits · real OPRA · {len(names)} names · since 2024-03")
+        today=pd.Timestamp.now().normalize(); end=(pd.Timestamp.now(tz="UTC")-pd.Timedelta(minutes=20)).isoformat().replace("+00:00","Z")
+        recs=[]; miss={"no_chain":0,"err":0}
+        def fetch(syms,start,stop_,tf="1Day"):
+            got={}
+            for j in range(0,len(syms),90):
+                ob=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v1beta1/options/bars",
+                    {"symbols":",".join(syms[j:j+90]),"timeframe":tf,"start":start.strftime("%Y-%m-%dT00:00:00Z"),"end":stop_.strftime("%Y-%m-%dT00:00:00Z"),"limit":10000,"sort":"asc"},pages=4)
+                for s_,arr in (ob or {}).items(): got[s_]=arr
+                time.sleep(0.25)
+            return got
+        def px_on(arr,dstr):
+            b=next((b for b in arr or [] if str(b["t"])[:10]==dstr),None); return float(b["c"]) if b else None
+        def bar_at(bars,day,hh,mm):
+            return next((b for b in bars if b[0].date()==day and (b[0].hour,b[0].minute)==(hh,mm)),None)
+        for t in names:
+            try:
+                df=_yf_download_retry(t,"5y","1d",timeout=20,attempts=2)
+                if df is None or len(df)<300: continue
+                df=df.dropna(subset=["Open","High","Low","Close","Volume"])
+                idx=df.index; v=df["Volume"].astype(float).values
+                E=_bt_earnings(t)
+                try: E=sorted(set(E)|{pd.Timestamp(x).normalize() for x in (earnings_dates_cached(t) or [])})
+                except Exception: pass
+                ev=[]
+                for e in E:
+                    if e<pd.Timestamp("2024-02-20") or e>=today-pd.Timedelta(days=14): continue
+                    i0=event_session_index(df,e)
+                    if i0 is None or i0<70 or i0>=len(df)-9: continue
+                    i=confirm_day1_index(df,i0)
+                    if idx[i]<pd.Timestamp("2024-03-01"): continue
+                    bv=float(np.nanmean(v[max(0,i-21):i-1]))
+                    if bv<=0 or v[i]/bv<1.5: continue
+                    ev.append((pd.Timestamp(idx[i-1]).normalize(),pd.Timestamp(idx[i]).normalize()))
+                if not ev: continue
+                sb=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/{t}/bars",
+                    {"timeframe":"1Day","start":"2024-02-01T00:00:00Z","end":end,"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":10000,"sort":"asc"},pages=3)
+                rb={pd.Timestamp(b["t"]).tz_convert("America/New_York").normalize().tz_localize(None):b for b in sb or []}
+                for d0,d1 in ev:
+                    if d0 not in rb or d1 not in rb: continue
+                    b0,b1=rb[d0],rb[d1]; S0=float(b0["c"]); ph=float(b0["h"]); pl=float(b0["l"]); c1=float(b1["c"])
+                    ds1=str(d1.date())
+                    ex=next((d1+pd.Timedelta(days=k) for k in range(6,13) if (d1+pd.Timedelta(days=k)).weekday()==4),None)
+                    got=None
+                    for exd in (ex,ex-pd.Timedelta(days=1)):
+                        inc1,inc2=_strike_inc(c1); ks=set()
+                        for inc in (inc1,inc2):
+                            for m in np.arange(1.0,1.121,0.01):
+                                ks.add(("C",round(np.round(c1*m/inc)*inc,2))); ks.add(("P",round(np.round(c1*(2-m)/inc)*inc,2)))
+                        got=fetch(sorted({_occ(t,exd,K,cp) for cp,K in ks}),d1-pd.Timedelta(days=1),exd+pd.Timedelta(days=1))
+                        if got: exb=str((exd-pd.Timedelta(days=1)).date()); T=max(1,(exd-d1).days)/365.0; break
+                    if not got: miss["no_chain"]+=1; continue
+                    legs={"C":[],"P":[]}
+                    for s_,arr in got.items():
+                        p_=_occ_parse(s_); px=px_on(arr,ds1)
+                        if not p_ or not px or px<=0.03: continue
+                        cp="C" if p_["type"]=="call" else "P"; iv=_iv_any(cp,px,c1,p_["strike"],T)
+                        if iv:
+                            dl=_bs_delta_call(c1,p_["strike"],T,iv); legs[cp].append((s_,p_["strike"],px,dl if cp=="C" else 1-dl))
+                    pick={}
+                    for cp in ("C","P"):
+                        if legs[cp]:
+                            L=min(legs[cp],key=lambda x:abs(x[3]-.30))
+                            if abs(L[3]-.30)<=.12: pick[cp]=L
+                    if len(pick)<2: miss["no_chain"]+=1; continue
+                    s30=_rth(_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/{t}/bars",
+                        {"timeframe":"30Min","start":d1.strftime("%Y-%m-%dT00:00:00Z"),"end":(d1+pd.Timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z"),"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":1000,"sort":"asc"},pages=1))
+                    o30=fetch([pick["C"][0],pick["P"][0]],d1,d1+pd.Timedelta(days=1),"30Min")
+                    sa=bar_at(s30,d1.date(),15,30)
+                    sb1=[b for b in s30 if b[0].date()==d1.date() and (b[0].hour,b[0].minute)<(15,30)]
+                    if not sa or not sb1: continue
+                    hi_=max(b[2] for b in sb1); lo_=min(b[3] for b in sb1); px_=sa[1]; up=px_>=S0
+                    setup=(px_>S0 and lo_>ph*1.005 and (px_-lo_)/max(hi_-lo_,1e-9)<.75) or (px_<S0 and hi_<pl*0.995 and (hi_-px_)/max(hi_-lo_,1e-9)<.75)
+                    res={}
+                    for cp in ("C","P"):
+                        ob=_rth(o30.get(pick[cp][0]) or []); oa=bar_at(ob,d1.date(),15,30)
+                        if not oa: break
+                        fill=oa[5]; rest=[x for x in ob if x[0]>oa[0] and x[0].date()==d1.date()]
+                        synth={"t":ds1,"h":max([x[2] for x in rest],default=fill),"c":(rest[-1][4] if rest else fill)}
+                        days=[synth]+[b for b in (got.get(pick[cp][0]) or []) if str(b["t"])[:10]>ds1]
+                        res[cp]={"fill":fill,"runner":leg_replay_stock_stop(days,fill,exb,{},None,True),
+                                 "tp50":leg_replay_simple(days,fill,exb,.5),"tp100":leg_replay_simple(days,fill,exb,1.0),"days":days}
+                    if len(res)<2: continue
+                    fc,fp=res["C"]["fill"],res["P"]["fill"]; tot=fc+fp
+                    comb={}
+                    for k in ("runner","tp50","tp100"):
+                        a_,b_=res["C"][k],res["P"][k]
+                        if a_ is None or b_ is None: continue
+                        comb[k]=(fc*a_+fp*b_)/tot
+                    old=grade_strangle(fc,fp,res["C"]["days"][1:],res["P"]["days"][1:],ds1,2,exb)
+                    if old.get("status") in ("win","loss"): comb["old"]=float(old["pct"])
+                    comb["single_runner"]=res["C" if up else "P"]["runner"]
+                    recs.append({"t":t,"d":d1,"up":up,"setup":setup,"comb":comb,"year":d1.year})
+            except Exception as e:
+                miss["err"]+=1; P(f"[pse] {t} error {e!r}"[:160])
+        P(f"[pse] {len(recs)} day-1 reports priced (both legs) · setups {sum(r['setup'] for r in recs)} · skipped no chain {miss['no_chain']}, errors {miss['err']}")
+        lab={"runner":"strangle, each leg half +30% + runner","tp50":"strangle, each leg all out +50%","tp100":"strangle, each leg all out +100%",
+             "old":"strangle, old lane rule (+150% leg, -35%, 2 sessions)","single_runner":"single leg in the day-1 direction, half +30% + runner"}
+        def summ(rows,k):
+            p=[r["comb"][k] for r in rows if r["comb"].get(k) is not None]
+            if len(p)<5: return f"n {len(p)}"
+            return f"n {len(p)} · win {100*np.mean([x>0 for x in p]):.0f}% · avg {np.mean(p):+.1f}% · median {np.median(p):+.1f}% · net {np.mean([_pe_net(x,.025) for x in p]):+.1f}%"
+        for grp,R in (("all",recs),("setups",[r for r in recs if r["setup"]]),("setups up",[r for r in recs if r["setup"] and r["up"]]),("setups down",[r for r in recs if r["setup"] and not r["up"]]),("not setups",[r for r in recs if not r["setup"]])):
+            for k in ("runner","tp50","tp100","old","single_runner"):
+                P(f"[pse {grp}] {lab[k]}: {summ(R,k)}")
+        for y in sorted({r["year"] for r in recs}):
+            R=[r for r in recs if r["setup"] and r["year"]==y]
+            P(f"[pse setups {y}] strangle runner {summ(R,'runner')} | single leg {summ(R,'single_runner')}")
+        P("[pse] done")
+    except Exception as e:
+        P(f"[pse error] {e!r}")
+    finally:
+        PSE_STATE["running"]=False
+
+
+@app.get("/api/backtest/pestr/print")
+def api_backtest_pestr_print():
+    if PSE_STATE["running"] or time.time()-PSE_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
+    PSE_STATE["last"]=time.time()
+    threading.Thread(target=print_pe_strangle_exec,daemon=True,name="bt-pse").start()
+    return jsonify({"ok":True,"queued":True})
 
 
 @app.get("/api/pe-cont")
