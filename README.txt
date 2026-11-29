@@ -1,3 +1,6 @@
+v38.30
+- Fix: the rotation payload now carries the last close (v38.20 put it in the wrong scan), so rotation cards show the 'now' marker on the price bar and how far the trigger is. Cache rotstrat-v3830.
+
 v38.29
 - Post-earnings continuation lane adds watch-only puts (the mirror setup: down day 1, bounce held below the prior-day low, off the low). Shown as gray WATCH PUT cards with no buy plan, logged with side P and graded nightly; calls and watch puts have separate records (page header, digest).
 
