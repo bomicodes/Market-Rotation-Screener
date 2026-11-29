@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.17"
+APP_VERSION = "38.18"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -7317,14 +7317,10 @@ ROT_WEAK_BREADTH=0.60; ROT_APLUS=4; ROT_LAGGARD_TOP=6
 
 
 def _rotation_core_score(z):
-    """Pure. The backtested tier score: FTFC 3 + fresh earnings 2 + quiet volume 1 + weak breadth 1.
-    A+ = 4 or more (stock backtest 2018+: score >=4 won 70.0%, +$131/trade)."""
-    sc=0
-    if z.get("ftfc_full"): sc+=3
-    if z.get("earn_bucket")=="post": sc+=2
-    if z.get("ud") is not None and z["ud"]<=ROT_UD_QUIET: sc+=1
-    if z.get("weak_breadth"): sc+=1
-    return sc
+    """Pure. v38.18 (after the out-of-sample test): setup score (FTFC 3, quiet volume 1, weak breadth 1,
+    uncrowded calls 1) + 1 for a fresh earnings report. Leaders are A+ at 4+ (out of sample: setup 4+
+    won 68-69%; the old earnings-weighted 5-6 fell to 64%)."""
+    return _rotation_setup_score(z)+(1 if z.get("earn_bucket")=="post" else 0)
 
 
 def _rotation_setup_score(z):
@@ -7479,11 +7475,9 @@ def rotation_strat_payload(budget=250, top=8, weekly=True):
             if ea.get("earnings_action")=="skip":
                 rejected.append({"ticker":t,"reason":f"earnings {z.get('next_earnings')} too close to sell before"}); continue
             z["core_score"]=_rotation_core_score(z); z["setup_score"]=_rotation_setup_score(z)
-            if z.get("mode")=="laggard":
-                # backtest 11/28: laggards with setup score 2+ won 67.7% (+$133/trade) vs 62.6% (+$42)
-                z["tier"]="A" if z["setup_score"]>=2 else "watch"
-            else:
-                z["tier"]="A+" if z["core_score"]>=ROT_APLUS else ("A" if z["setup_score"]>=ROT_APLUS else "watch")
+            # v38.18: out of sample the laggard grade did not hold, so every laggard setup is equal
+            z["tier"]="laggard" if z.get("mode")=="laggard" else ("A+" if z["core_score"]>=ROT_APLUS else "watch")
+            z["rank_score"]=z["core_score"]
             rows.append(z); per_mode[z.get("mode","leader")]=per_mode.get(z.get("mode","leader"),0)+1
         except Exception as e:
             rejected.append({"ticker":t,"reason":str(e)[:80]})
@@ -7491,11 +7485,11 @@ def rotation_strat_payload(budget=250, top=8, weekly=True):
             if NIGHTLY.get("running"):
                 try: _nightly_free_memory(("visible-","alpaca-intraday","alpaca-hour","yf-","chart-","strat-","options-scan","options-v"))
                 except Exception: pass
-    rows.sort(key=lambda z:(z.get("mode")!="leader",{"A+":0,"A":1}.get(z.get("tier"),2),-(z.get("rank_score") or 0),-(z.get("ftfc_count") or 0),-z["sector_vs_spy_20d"]))
+    rows.sort(key=lambda z:(z.get("mode")!="leader",{"A+":0}.get(z.get("tier"),1),-(z.get("rank_score") or 0),-(z.get("ftfc_count") or 0),-z["sector_vs_spy_20d"]))
     return {"available":True,"rows":rows,"candidates":len(cands),"scanned":seen,"rejected":rejected[:15],"weekly":weekly,"breadth":breadth,"weak_breadth":weak,
             "rules":"Leader (beats its SPDR sector, above the 50-day) in a sector beating SPY and improving; weekly candle green; "
                     "STRAT 2U-1 inside bar or failed 2D on the latest bar. Buy-stop over the signal high for the next session only, "
-                    "stop at the signal low. Laggards (2+ pts behind the sector, above the 50-day, 2D or 2D-1 entry): sell all at +30%. A+ = tier score 4+ (FTFC 3, fresh earnings 2, quiet volume 1, weak breadth 1). Options: weekly call ~3% OTM (OTM_PCT); sell half at +30% premium (base hit), runner with a break-even stop; if earnings or a product/investor event falls inside the hold, sell by the close the session before. Ranked by FTFC, fresh earnings, quiet volume and uncrowded calls. Check footprint delta on the trigger bar before entering."}
+                    "stop at the signal low. Laggards (2+ pts behind the sector, above the 50-day, 2D or 2D-1 entry): sell all at +30%. A+ = score 4+ (FTFC 3, quiet volume 1, weak breadth 1, uncrowded calls 1, fresh earnings 1). Options: weekly call ~3% OTM (OTM_PCT); sell half at +30% premium (base hit), runner with a break-even stop; if earnings or a product/investor event falls inside the hold, sell by the close the session before. Ranked by FTFC, fresh earnings, quiet volume and uncrowded calls. Check footprint delta on the trigger bar before entering."}
 
 
 def _rotation_earnings_action(signal_date, next_earnings, max_hold=15):
@@ -7557,7 +7551,7 @@ def _weekly_label(z):
 def rotation_strat_lines(payload):
     rows=(payload or {}).get("rows") or []
     br=(payload or {}).get("breadth")
-    head=f"[digest rotation] breadth {int(100*br)}% of the universe above the 50-day{' (weak: +1 to every setup)' if (payload or {}).get('weak_breadth') else ''} · leaders: A+ = tier score 4+, A = setup score 4+ (no earnings needed) · laggards: A = setup score 2+ · watch = the rest" if br is not None else None
+    head=f"[digest rotation] breadth {int(100*br)}% of the universe above the 50-day{' (weak: +1 to every setup)' if (payload or {}).get('weak_breadth') else ''} · leaders: A+ = score 4+ (FTFC 3, quiet volume 1, weak breadth 1, uncrowded calls 1, fresh earnings 1) · laggards: all equal, sell all at +30% · watch = the rest" if br is not None else None
     if not rows: return ([head] if head else [])+[f"[digest rotation] no setups tonight ({(payload or {}).get('candidates',0)} signals, {(payload or {}).get('scanned',0)} stocks scanned)"]
     out=[head] if head else []
     for mode,tag in (("leader","rotation"),("laggard","laggard")):
@@ -7567,7 +7561,7 @@ def rotation_strat_lines(payload):
                 f"{z.get('tier','watch').upper()} {z['ticker']} ({z['parent']} {z.get('sector_vs_spy_20d'):+}% vs SPY, stock {z.get('rs_vs_sector_20d'):+}% vs sector) {z['signal']} · {_ftfc_label(z)} · {_room_label(z)} · buy-stop {z['entry']} stop {z['stop']} half {z['half_at']} tgt {z['target']} · {_dg_plan(z.get('entry_plan')).split(' · ')[-1]}"
                 f" · flow: {(z.get('flow') or {}).get('read')} (score {(z.get('flow') or {}).get('score')}, {(z.get('flow') or {}).get('bias')})"
                 f" · earnings {z.get('next_earnings')} ({z.get('days_to_earnings')}d){(' · SELL BY '+str(z.get('sell_by'))+' close') if z.get('sell_by') else ''}"
-                f" · tier score {z.get('core_score')} · setup score (no earnings) {z.get('setup_score')} ({', '.join(z.get('reasons') or []) or 'no extras'})"
+                f" · score {z.get('core_score')} ({', '.join(z.get('reasons') or []) or 'no extras'})"
                 f"{_weekly_label(z)}{(' · EVENT '+z['event_ahead']['label']+' '+z['event_ahead']['date']) if z.get('event_ahead') else ''}"
                 for z in rr[k:k+2]))
     return out
@@ -7579,7 +7573,7 @@ def api_rotation_strat():
         try: budget=int(float(request.args.get("budget") or 250))
         except Exception: budget=250
         force=request.args.get("refresh")=="1"
-        payload,stale,err=cached_refresh_safe(f"rotstrat-v3815:{budget}",lambda:rotation_strat_payload(budget),force=force,ttl=6*3600)
+        payload,stale,err=cached_refresh_safe(f"rotstrat-v3818:{budget}",lambda:rotation_strat_payload(budget),force=force,ttl=6*3600)
         return jsonify({"ok":True,**payload,"stale":stale,"refresh_error":err})
     except Exception as e:return jsonify({"ok":False,"error":str(e)}),500
 
