@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.19"
+APP_VERSION = "38.20"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -6252,6 +6252,8 @@ def pead_scan_payload(budget=250, quota=None):
         d=z["direction"]
         if got[d]>=quota.get(d,0): continue
         t=z["ticker"]
+        try: z["close"]=round(float(data[t]["Close"].astype(float).iloc[-1]),2)
+        except Exception: pass
         try:
             liq=contract_liquidity_gate(t,"0-30",allow_leaps=False)
             if liq.get("liquidity") not in ("Liquid","Tradable"):
@@ -7584,7 +7586,7 @@ def api_rotation_strat():
         try: budget=int(float(request.args.get("budget") or 250))
         except Exception: budget=250
         force=request.args.get("refresh")=="1"
-        payload,stale,err=cached_refresh_safe(f"rotstrat-v3818:{budget}",lambda:rotation_strat_payload(budget),force=force,ttl=6*3600)
+        payload,stale,err=cached_refresh_safe(f"rotstrat-v3820:{budget}",lambda:rotation_strat_payload(budget),force=force,ttl=6*3600)
         return jsonify({"ok":True,**payload,"stale":stale,"refresh_error":err})
     except Exception as e:return jsonify({"ok":False,"error":str(e)}),500
 
@@ -11372,22 +11374,52 @@ body.v32 [hidden]{display:none!important}.v32LogForm input{width:72px;min-height
     <section class="v32Panel v38RotWrap" id="v38Rot"><div class="v32PanelHead"><h2>Rotation setups · backtested lane</h2><span id="v38RotSub" class="v32Muted">Loading…</span></div><div id="v38RotCards"></div></section>
 <script>
 (function(){
- function esc(x){return String(x==null?"":x).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+ function esc(x){return String(x==null?"":x).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+ function usd(v,d){v=Number(v);return Number.isFinite(v)?"$"+v.toFixed(d==null?2:d):"—"}
  function card(z){
-  var lag=z.mode==="laggard", tier=z.tier||"watch", cls=tier==="A+"?"aplus":(lag?"lag":"watch");
-  var w=z.weekly_pick||{}, plan="";
-  if(w && w.symbol){
-   plan='<div class="v38Plan"><b>Weekly '+esc(String(w.expiration).slice(5))+' $'+esc(w.strike)+'C</b> ≈ $'+esc(w.mid)+' ($'+esc(w.cost)+')'+(w.over_budget?' <span class="v38Warn">over budget</span>':'')+
-    ' · '+(w.plan==="all"?'sell <b>ALL</b> at $'+esc(w.base_hit_at)+' (+'+esc(w.base_hit_pct)+'% of your fill)':'sell <b>half</b> at $'+esc(w.base_hit_at)+' (+'+esc(w.base_hit_pct)+'% of your fill) · runner: stop at your fill price, hold to the day before expiration')+
-    ' · limit orders near the mid; skip if the spread is wider than ~6%</div>';
+  var lag=z.mode==="laggard", tier=z.tier||"watch";
+  var edge=tier==="A+"?"#3DD68C":(lag?"#7AA7FF":"#8B97A6");
+  var badge=lag?"LAGGARD":(tier==="A+"?"A+":"WATCH");
+  var badgeCss=tier==="A+"?"color:#3DD68C;background:#10261C":(lag?"color:#7AA7FF;background:#121C30":"color:#B7C2CF;background:#1A2330");
+  var w=z.weekly_pick||{};
+  var near=(z.close!=null&&z.entry)?(100*(z.entry-z.close)/z.close):null;
+  var status=z.sell_by?'Sell by '+esc(z.sell_by)+' · '+(z.event_ahead?esc(z.event_ahead.label):'earnings'):('Trigger set · 2U above '+usd(z.entry)+(near!=null?' · '+Math.abs(near).toFixed(1)+'% away':''));
+  var statusColor=z.sell_by?"#F2B84B":edge;
+  var sum=(lag?'Laggard catching up to its sector':'Sector leader')+' · '+esc(z.parent)+' is '+(z.sector_vs_spy_20d>=0?'+':'')+esc(z.sector_vs_spy_20d)+'% vs SPY over 20 days, '+esc(z.ticker)+' is '+(z.rs_vs_sector_20d>=0?'+':'')+esc(z.rs_vs_sector_20d)+'% vs its sector.';
+  var ladder=(typeof v32Ladder==="function")?v32Ladder("bullish",z.stop,z.entry,z.target,z.close):'';
+  var chips=(z.reasons||[]).slice(0,4).map(function(r){return '<span>'+esc(r)+'</span>'}).join('');
+  var flowCol=/call/i.test((z.flow&&z.flow.read)||'')&&!/put/i.test((z.flow&&z.flow.read)||'')?'#3DD68C':'#8B97A6';
+  var flow=z.flow&&z.flow.read?'<div style="font-size:12.5px;margin-top:8px;color:'+flowCol+'">Options flow · '+esc(z.flow.read)+'</div>':'';
+  var walls='';
+  if(z.call_wall!=null||z.put_wall!=null){
+   var cwWarn=(z.call_wall_r!=null&&z.call_wall_r<1)?' <span style="color:#F2B84B">· inside +1R, may cap the move</span>':'';
+   walls='<div style="font-size:12.5px;margin-top:4px;color:#B7C2CF">'+(z.call_wall!=null?'Call wall '+usd(z.call_wall)+(z.call_wall_r!=null?' ('+(z.call_wall_r>=0?'+':'')+esc(z.call_wall_r)+'R)':''):'')+(z.put_wall!=null?' · put wall '+usd(z.put_wall):'')+cwWarn+'</div>';
   }
-  var sell=z.sell_by?'<div class="v38Warn">Sell by the close on '+esc(z.sell_by)+' ('+(z.event_ahead?esc(z.event_ahead.label):'earnings '+esc(z.next_earnings))+')</div>':'';
-  var cw=(z.call_wall!=null)?'call wall $'+esc(z.call_wall)+(z.call_wall_r!=null?' ('+(z.call_wall_r>=0?'+':'')+esc(z.call_wall_r)+'R)':''):'';
-  var flow=z.flow&&z.flow.read?esc(z.flow.read):'—';
-  return '<div class="v38Rot '+cls+'"><div class="v38RotTop"><span class="v38Tier '+cls+'">'+esc(lag?'LAGGARD':tier.toUpperCase())+'</span><b>'+esc(z.ticker)+'</b><span class="v32Muted">'+esc(z.parent)+' · '+esc(z.signal)+'</span>'+
-   '<span class="v32Muted">score '+esc(z.core_score)+(z.reasons&&z.reasons.length?' · '+esc(z.reasons.join(', ')):'')+'</span></div>'+
-   '<div class="v38Grid"><div><span>Buy-stop</span> $'+esc(z.entry)+' <span>(next session only)</span></div><div><span>Stop</span> $'+esc(z.stop)+'</div><div><span>+0.5R / 2R</span> $'+esc(z.half_at)+' / $'+esc(z.target)+'</div>'+
-   '<div><span>Sector vs SPY 20d</span> '+esc(z.sector_vs_spy_20d)+'% · <span>stock vs sector</span> '+esc(z.rs_vs_sector_20d)+'%</div><div><span>Flow</span> '+flow+'</div><div><span>Walls</span> '+(cw||'—')+(z.put_wall!=null?' · put wall $'+esc(z.put_wall):'')+'</div></div>'+sell+plan+'</div>';
+  var contract, order='';
+  if(w&&w.symbol){
+   var all=w.plan==="all";
+   contract='<b class="v32Num">'+esc(w.expiration)+' $'+esc(w.strike)+'C (weekly)</b><span class="v32Num" style="color:'+(w.over_budget?'#FF8A78':'#8B97A6')+'">≈ '+usd(w.mid)+' ('+usd(w.cost,0)+')'+(w.over_budget?' · over budget':'')+'</span>';
+   order='<div class="v352Order"><div class="v352Head">Plan (premium)</div>'+
+    '<div>Buy limit near the mid ≈ '+usd(w.mid)+' once the stock trades above '+usd(z.entry)+'</div>'+
+    '<div class="v352Exits"><div>'+(all?'Sell <b>all</b>':'Sell <b>half</b>')+' at '+usd(w.base_hit_at)+' (+'+esc(w.base_hit_pct)+'% of your fill)</div>'+
+    (all?'':'<div>Runner: stop at your fill price, hold to the day before expiration</div>')+
+    '<div>Stock closes below '+usd(z.stop)+': exit</div></div>'+
+    '<div class="v352Note">Skip if the spread is wider than ~6%</div></div>';
+  }else{
+   contract='<b>Contract</b><span class="v32Muted">'+(w&&w.error?'unavailable':'no weekly in budget')+'</span>';
+  }
+  var more=['<div><b>Levels</b> Buy-stop '+usd(z.entry)+' (next session only) · stop '+usd(z.stop)+' · +0.5R '+usd(z.half_at)+' · 2R '+usd(z.target)+'</div>',
+   '<div><b>Signal</b> '+esc(z.signal)+' · score '+esc(z.core_score)+(z.reasons&&z.reasons.length?' ('+esc(z.reasons.join(', '))+')':'')+'</div>'];
+  if(z.sell_by)more.push('<div><b>Sell by</b> the close on '+esc(z.sell_by)+' ('+(z.event_ahead?esc(z.event_ahead.label):'earnings '+esc(z.next_earnings))+')</div>');
+  return '<article class="v32Card" style="--edge:'+edge+';margin-bottom:12px">'+
+   '<div><div><span class="v32Tick v32Num">'+esc(z.ticker)+'</span><span class="v32Dir" style="'+badgeCss+'">'+badge+'</span></div>'+
+   '<div class="v32Lane">'+esc(z.signal)+' · '+esc(z.parent)+'</div><div class="v32Status" style="color:'+statusColor+'">'+status+'</div>'+
+   '<div class="v32Muted" style="font-size:12px;margin-top:4px">score '+esc(z.core_score)+'</div></div>'+
+   '<div style="min-width:0"><div class="v32Sum">'+sum+'</div>'+ladder+flow+walls+'<div class="v32Chips">'+chips+'</div></div>'+
+   '<div class="v32Right"><div class="v32RR"><span class="v32Muted">Reward / risk</span><b class="v32Num">2.0</b></div>'+
+   '<div class="v32Contract">'+contract+order+'</div>'+
+   '<div class="v32Btns"><button type="button" class="v32Btn grow" data-v32-chart="'+esc(z.ticker)+'" data-parent="'+esc(z.parent||'')+'">Chart</button></div></div>'+
+   '<details class="v32More"><summary>Plan details</summary>'+more.join('')+'</details></article>';
  }
  function load(force){
   var b=document.getElementById("v32Budget"), budget=(b&&b.value)?b.value:200;
@@ -11400,7 +11432,7 @@ body.v32 [hidden]{display:none!important}.v32LogForm input{width:72px;min-height
    host.innerHTML=rows.map(card).join("");
   }).catch(function(){sub.textContent="unavailable"});
  }
- if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",function(){load(false)});else load(false);
+ if(document.readyState==="complete")load(false);else window.addEventListener("load",function(){load(false)});
  document.addEventListener("click",function(e){var t=e.target; if(t&&t.id==="v32Refresh")setTimeout(function(){load(false)},300)});
 })();
 </script>
