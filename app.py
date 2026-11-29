@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.29"
+APP_VERSION = "38.30"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -6252,8 +6252,6 @@ def pead_scan_payload(budget=250, quota=None):
         d=z["direction"]
         if got[d]>=quota.get(d,0): continue
         t=z["ticker"]
-        try: z["close"]=round(float(data[t]["Close"].astype(float).iloc[-1]),2)
-        except Exception: pass
         try:
             liq=contract_liquidity_gate(t,"0-30",allow_leaps=False)
             if liq.get("liquidity") not in ("Liquid","Tradable"):
@@ -7430,6 +7428,8 @@ def rotation_strat_payload(budget=250, top=8, weekly=True):
     for z in cands:
         if per_mode.get(z.get("mode","leader"),0)>=(top if z.get("mode")!="laggard" else ROT_LAGGARD_TOP): continue
         t=z["ticker"]
+        try: z["close"]=round(float(data[t]["Close"].astype(float).iloc[-1]),2)
+        except Exception: pass
         try:
             liq=contract_liquidity_gate(t,"0-30",allow_leaps=False)
             if liq.get("liquidity") not in ("Liquid","Tradable"):
@@ -7586,7 +7586,7 @@ def api_rotation_strat():
         try: budget=int(float(request.args.get("budget") or 250))
         except Exception: budget=250
         force=request.args.get("refresh")=="1"
-        payload,stale,err=cached_refresh_safe(f"rotstrat-v3820:{budget}",lambda:rotation_strat_payload(budget),force=force,ttl=6*3600)
+        payload,stale,err=cached_refresh_safe(f"rotstrat-v3830:{budget}",lambda:rotation_strat_payload(budget),force=force,ttl=6*3600)
         return jsonify({"ok":True,**payload,"stale":stale,"refresh_error":err})
     except Exception as e:return jsonify({"ok":False,"error":str(e)}),500
 
@@ -12576,6 +12576,22 @@ body.v32 [hidden]{display:none!important}.v32LogForm input{width:72px;min-height
 (function(){
  function esc(x){return String(x==null?"":x).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
  function usd(v,d){v=Number(v);return Number.isFinite(v)?"$"+v.toFixed(d==null?2:d):"—"}
+ function pbar(z){
+  var put=z.side==="P", lvl=put?z.prev_low:z.prev_high;
+  var items=[{v:lvl,l:put?"prior low":"prior high",c:"#F2B84B"},{v:z.day_low,l:"day low",c:"#8B97A6"},{v:z.day_high,l:"day high",c:"#8B97A6"},{v:z.last,l:"now",c:put?"#FF8A78":"#3DD68C"}]
+   .filter(function(o){return Number.isFinite(Number(o.v))});
+  if(items.length<3)return "";
+  var vals=items.map(function(o){return Number(o.v)}), lo=Math.min.apply(null,vals), hi=Math.max.apply(null,vals), pad=(hi-lo)*.08||1, A=lo-pad, B=hi+pad;
+  var pc=function(v){return Math.round((Number(v)-A)/(B-A)*1000)/10};
+  items.forEach(function(o){o.pc=pc(o.v)}); items.sort(function(x,y){return x.pc-y.pc});
+  var last={above:-99,below:-99,below2:-99}, rowsN=["above","below","below2"];
+  items.forEach(function(o){o.row=rowsN.filter(function(r){return o.pc-last[r]>=22})[0]||rowsN.slice().sort(function(a,b){return last[a]-last[b]})[0]; last[o.row]=o.pc});
+  var r3=items.some(function(o){return o.row==="below2"});
+  var mk=function(o){var t='<span class="v32Num" style="color:'+o.c+'">'+o.l+' '+usd(o.v)+'</span>', ii='<i style="background:'+o.c+'"></i>';
+   return o.row!=="above"?'<div class="mk '+o.row+'" style="left:'+o.pc+'%">'+ii+t+'</div>':'<div class="mk" style="left:'+o.pc+'%">'+t+ii+'</div>'};
+  var dl=pc(z.day_low), dh=pc(z.day_high);
+  return '<div class="v32Ladder'+(r3?' r3':'')+'"><div class="trk"></div><div class="rw" style="left:'+Math.min(dl,dh)+'%;width:'+Math.abs(dh-dl)+'%;background:'+(put?'#7A3328':'#1F6B47')+'"></div>'+items.map(mk).join("")+'</div>';
+ }
  function card(z){
   var k=z.contract||{}, put=z.side==="P";
   if(put){
@@ -12586,7 +12602,7 @@ body.v32 [hidden]{display:none!important}.v32LogForm input{width:72px;min-height
     '<div><div><span class="v32Tick v32Num">'+esc(z.ticker)+'</span><span class="v32Dir" style="color:#B7C2CF;background:#1A2330">WATCH PUT</span></div>'+
     '<div class="v32Lane">Post-earnings continuation · reported '+esc(z.report)+(z.report_time?' ('+esc(z.report_time)+')':'')+'</div>'+
     '<div class="v32Status" style="color:#8B97A6">Day 1 · '+esc(z.move_pct)+'% · last '+usd(z.last)+'</div></div>'+
-    '<div style="min-width:0"><div class="v32Sum">Down after earnings, the bounce stayed below the prior-day low ('+usd(z.prev_low)+') and it is trading off the low: the mirror of the call setup.</div>'+
+    '<div style="min-width:0"><div class="v32Sum">Down after earnings, the bounce stayed below the prior-day low ('+usd(z.prev_low)+') and it is trading off the low: the mirror of the call setup.</div>'+pbar(z)+
     '<div class="v32Chips">'+(z.why||[]).map(function(w){return '<span>'+esc(w)+'</span>'}).join('')+'</div></div>'+
     '<div class="v32Right"><div class="v32Contract">'+pc+'</div>'+
     '<div class="v32Btns"><button type="button" class="v32Btn grow" data-v32-chart="'+esc(z.ticker)+'">Chart</button></div></div></article>';
@@ -12596,12 +12612,11 @@ body.v32 [hidden]{display:none!important}.v32LogForm input{width:72px;min-height
     '<div class="v352Exits"><div>Sell <b>half</b> at '+usd(k.base_hit_at)+' (+30% of your fill)</div><div>Runner: stop at your fill price, out by '+esc(k.exit_by)+' (day before expiration)</div></div>'+
     '<div class="v352Note">Check the real bid/ask in Webull; skip if it is wider than ~6%</div></div>'
     :'<b>Contract</b><span class="v32Muted">'+(k.error?'unavailable':'no ~0.30-delta weekly found')+'</span>';
-  var ladder=(typeof v32Ladder==="function")?v32Ladder("bullish",z.prev_high,z.prev_close,z.day_high,z.last):'';
   return '<article class="v32Card" style="--edge:#3DD68C;margin-bottom:12px">'+
    '<div><div><span class="v32Tick v32Num">'+esc(z.ticker)+'</span><span class="v32Dir long">CALL</span></div>'+
    '<div class="v32Lane">Post-earnings continuation · reported '+esc(z.report)+(z.report_time?' ('+esc(z.report_time)+')':'')+'</div>'+
    '<div class="v32Status" style="color:#3DD68C">Day 1 · '+(z.move_pct>=0?'+':'')+esc(z.move_pct)+'% · last '+usd(z.last)+'</div></div>'+
-   '<div style="min-width:0"><div class="v32Sum">Up after earnings, the dip held above the prior-day high ('+usd(z.prev_high)+') and it is trading off the high: the setup that won 72% in the backtest.</div>'+
+   '<div style="min-width:0"><div class="v32Sum">Up after earnings, the dip held above the prior-day high ('+usd(z.prev_high)+') and it is trading off the high: the setup that won 72% in the backtest.</div>'+pbar(z)+
    '<div class="v32Chips">'+(z.why||[]).map(function(w){return '<span>'+esc(w)+'</span>'}).join('')+'</div></div>'+
    '<div class="v32Right"><div class="v32Contract">'+contract+'</div>'+
    '<div class="v32Btns"><button type="button" class="v32Btn grow" data-v32-chart="'+esc(z.ticker)+'">Chart</button></div></div></article>';
