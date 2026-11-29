@@ -1,3 +1,6 @@
+v38.19 — Tonight page: "Rotation setups · backtested lane" panel at the top of Tonight's plan (A+ / watch leaders and
+laggards with buy-stop, stop, levels, score reasons, walls, flow, sell-by and the weekly contract plan) from /api/rotation-strat.
+
 v38.18 — after the out-of-sample test: leaders A+ = score 4+ (FTFC 3, quiet volume 1, weak breadth 1, uncrowded calls 1,
 fresh earnings 1 instead of 2); laggards have no grade (all equal, sell all at +30%).
 

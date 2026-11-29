@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.18"
+APP_VERSION = "38.19"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -4537,6 +4537,17 @@ button {
 .darkPoolContext{color:#7f97a8;line-height:1.5}
 
 
+
+.v38RotWrap{margin:0 0 18px}
+.v38Rot{border:1px solid #263140;border-radius:12px;padding:14px 16px;margin:10px 0;background:#0F141B}
+.v38Rot.aplus{border-left:4px solid #22c55e}.v38Rot.lag{border-left:4px solid #60a5fa}.v38Rot.watch{border-left:4px solid #475569;opacity:.88}
+.v38RotTop{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px}
+.v38RotTop b{font-size:20px}.v38Tier{font-size:12px;font-weight:700;padding:2px 8px;border-radius:999px;background:#1f2937}
+.v38Tier.aplus{background:#14532d;color:#86efac}.v38Tier.lag{background:#1e3a8a;color:#bfdbfe}
+.v38Grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px 18px;margin-top:8px;font-size:14px}
+.v38Grid div span{color:#8B97A6}
+.v38Plan{margin-top:8px;padding:8px 10px;border-radius:8px;background:#0B0F14;font-size:14px}
+.v38Warn{color:#fbbf24}
 </style>
 </head>
 <body>
@@ -11358,6 +11369,42 @@ body.v32 [hidden]{display:none!important}.v32LogForm input{width:72px;min-height
       <button type="button" data-v32-filter="focus" title="Only the setups with the best record: pullbacks with the trend, failed-bounce puts, and Strong post-earnings strangles">Focus</button><button type="button" data-v32-filter="all" class="on">All</button><button type="button" data-v32-filter="long">Long</button><button type="button" data-v32-filter="short">Short</button><button type="button" data-v32-filter="laggard">Laggards</button><button type="button" data-v32-filter="base">Bases</button><button type="button" data-v32-filter="pead">Earnings drift</button>
      </div>
     </div>
+    <section class="v32Panel v38RotWrap" id="v38Rot"><div class="v32PanelHead"><h2>Rotation setups · backtested lane</h2><span id="v38RotSub" class="v32Muted">Loading…</span></div><div id="v38RotCards"></div></section>
+<script>
+(function(){
+ function esc(x){return String(x==null?"":x).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+ function card(z){
+  var lag=z.mode==="laggard", tier=z.tier||"watch", cls=tier==="A+"?"aplus":(lag?"lag":"watch");
+  var w=z.weekly_pick||{}, plan="";
+  if(w && w.symbol){
+   plan='<div class="v38Plan"><b>Weekly '+esc(String(w.expiration).slice(5))+' $'+esc(w.strike)+'C</b> ≈ $'+esc(w.mid)+' ($'+esc(w.cost)+')'+(w.over_budget?' <span class="v38Warn">over budget</span>':'')+
+    ' · '+(w.plan==="all"?'sell <b>ALL</b> at $'+esc(w.base_hit_at)+' (+'+esc(w.base_hit_pct)+'% of your fill)':'sell <b>half</b> at $'+esc(w.base_hit_at)+' (+'+esc(w.base_hit_pct)+'% of your fill) · runner: stop at your fill price, hold to the day before expiration')+
+    ' · limit orders near the mid; skip if the spread is wider than ~6%</div>';
+  }
+  var sell=z.sell_by?'<div class="v38Warn">Sell by the close on '+esc(z.sell_by)+' ('+(z.event_ahead?esc(z.event_ahead.label):'earnings '+esc(z.next_earnings))+')</div>':'';
+  var cw=(z.call_wall!=null)?'call wall $'+esc(z.call_wall)+(z.call_wall_r!=null?' ('+(z.call_wall_r>=0?'+':'')+esc(z.call_wall_r)+'R)':''):'';
+  var flow=z.flow&&z.flow.read?esc(z.flow.read):'—';
+  return '<div class="v38Rot '+cls+'"><div class="v38RotTop"><span class="v38Tier '+cls+'">'+esc(lag?'LAGGARD':tier.toUpperCase())+'</span><b>'+esc(z.ticker)+'</b><span class="v32Muted">'+esc(z.parent)+' · '+esc(z.signal)+'</span>'+
+   '<span class="v32Muted">score '+esc(z.core_score)+(z.reasons&&z.reasons.length?' · '+esc(z.reasons.join(', ')):'')+'</span></div>'+
+   '<div class="v38Grid"><div><span>Buy-stop</span> $'+esc(z.entry)+' <span>(next session only)</span></div><div><span>Stop</span> $'+esc(z.stop)+'</div><div><span>+0.5R / 2R</span> $'+esc(z.half_at)+' / $'+esc(z.target)+'</div>'+
+   '<div><span>Sector vs SPY 20d</span> '+esc(z.sector_vs_spy_20d)+'% · <span>stock vs sector</span> '+esc(z.rs_vs_sector_20d)+'%</div><div><span>Flow</span> '+flow+'</div><div><span>Walls</span> '+(cw||'—')+(z.put_wall!=null?' · put wall $'+esc(z.put_wall):'')+'</div></div>'+sell+plan+'</div>';
+ }
+ function load(force){
+  var b=document.getElementById("v32Budget"), budget=(b&&b.value)?b.value:200;
+  var sub=document.getElementById("v38RotSub"), host=document.getElementById("v38RotCards"); if(!host)return;
+  fetch("/api/rotation-strat?budget="+encodeURIComponent(budget)+(force?"&refresh=1":"")).then(function(r){return r.json()}).then(function(j){
+   if(!j||!j.ok){sub.textContent="unavailable";return}
+   var rows=j.rows||[], br=j.breadth;
+   sub.textContent=(br!=null?"breadth "+Math.round(br*100)+"% above the 50-day"+(j.weak_breadth?" (weak: +1)":"")+" · ":"")+rows.filter(function(z){return z.tier==="A+"}).length+" A+ · "+rows.filter(function(z){return z.mode==="laggard"}).length+" laggards · "+rows.length+" total";
+   if(!rows.length){host.innerHTML='<div class="v32Muted">No rotation setups tonight.</div>';return}
+   host.innerHTML=rows.map(card).join("");
+  }).catch(function(){sub.textContent="unavailable"});
+ }
+ if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",function(){load(false)});else load(false);
+ document.addEventListener("click",function(e){var t=e.target; if(t&&t.id==="v32Refresh")setTimeout(function(){load(false)},300)});
+})();
+</script>
+
     <div id="v32Cards" class="v32Cards"></div>
     <details id="v32Filtered" class="v32Filtered" hidden><summary></summary><p></p></details>
    </section>
