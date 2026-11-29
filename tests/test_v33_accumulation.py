@@ -683,3 +683,10 @@ def test_v3815_tier_and_laggard_signal():
     assert r is not None and "checks" in r
     lines=A.rotation_strat_lines({"rows":[],"breadth":0.55,"weak_breadth":True,"candidates":0,"scanned":10})
     assert any("weak" in x for x in lines)
+
+
+def test_v3816_setup_score():
+    import app as A
+    z={"ftfc_full":True,"ud":1.2,"cp5":3.0,"weak_breadth":False}
+    assert A._rotation_setup_score(z)==4 and A._rotation_setup_score({"ftfc_full":True,"cp5":1.5})==4
+    assert A._rotation_setup_score({"ud":1.0,"weak_breadth":True})==2
