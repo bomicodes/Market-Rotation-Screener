@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.25"
+APP_VERSION = "38.26"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -4438,7 +4438,7 @@ def auth_required():
 def protect_app():
     # v29: the nightly trigger/status endpoints are public but self-limiting
     # (one run per market close, no data returned beyond run status).
-    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print") or request.path.startswith("/static/"):
+    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print", "/api/pe-cont/print") or request.path.startswith("/static/"):
         return None
     if auth_required():
         if request.path.startswith("/api/"):
@@ -9435,6 +9435,153 @@ def api_backtest_peexec_print():
 
 
 # ---------------------------------------------------------------------------
+# v38.26 LIVE LANE: POST-EARNINGS CONTINUATION CALLS (late-day scan)
+# Backtest (v38.25, real OPRA 30-min, 2024+): up day 1 with a volume spike whose low
+# held above the prior-day high and that sits off its high; ~0.30-delta weekly call
+# bought at 3:30 ET on day 1: 159 trades, 72% win, +26.9% avg (+20.7% after a 2.5%
+# half-spread), positive each year. Day-2 open +7%, day-2 limit -4%, day-2 3:30 mixed.
+# Runs once at ~15:00 ET on trading days (watchdog) -> KV pe-cont-latest, log pe-cont-log,
+# Render log [pe-late]. Graded nightly. Plan: half at +30% of the fill, runner with a
+# stop at the fill, out the day before expiry. Calls only.
+PEC_STATE={"running":False,"done_for":None}
+
+
+def pe_cont_check(prev_close, prev_high, day_high, day_low, last, vol_so_far, avg_vol):
+    """Pure. Returns (ok, reasons)."""
+    why=[]
+    if not all(x and x>0 for x in (prev_close,prev_high,day_high,day_low,last,avg_vol)): return False,["missing data"]
+    up=last>prev_close; held=day_low>prev_high*1.005
+    loc=(last-day_low)/max(day_high-day_low,1e-9); spike=vol_so_far>=1.2*avg_vol
+    why.append(f"up {100*(last/prev_close-1):+.1f}% vs the pre-report close" if up else "down on the day")
+    why.append(f"low ${day_low:.2f} held above the prior high ${prev_high:.2f}" if held else f"pulled back to/below the prior high ${prev_high:.2f}")
+    why.append(f"off the high ({100*loc:.0f}% of the day's range)" if loc<.75 else f"pinned near the high ({100*loc:.0f}% of the range)")
+    why.append(f"volume {vol_so_far/avg_vol:.1f}x a normal day" if spike else f"volume only {vol_so_far/avg_vol:.1f}x normal")
+    return bool(up and held and loc<.75 and spike), why
+
+
+def _pe_cont_contract(t, spot, today):
+    lo=today+pd.Timedelta(days=6); hi=today+pd.Timedelta(days=12)
+    contracts=alpaca_option_contracts(t,lo.strftime("%Y-%m-%d"),hi.strftime("%Y-%m-%d")); meta={x.get("symbol"):x for x in contracts if x.get("symbol")}
+    snaps=alpaca_option_chain(t,lo.strftime("%Y-%m-%d"),hi.strftime("%Y-%m-%d"),spot)
+    rows=[option_contract_row(s,sn,meta[s],spot) for s,sn in (snaps or {}).items() if s in meta]
+    rows=[r for r in rows if str(r.get("type","")).lower().startswith("c") and r.get("mid") and r.get("delta") is not None]
+    if not rows: return None
+    fri=[r for r in rows if pd.Timestamp(r["expiration"]).weekday()==4] or rows
+    exp=min({r["expiration"] for r in fri})
+    cand=[r for r in fri if r["expiration"]==exp and .15<=r["delta"]<=.45]
+    if not cand: return None
+    r=min(cand,key=lambda x:abs(x["delta"]-.30))
+    exit_by=str((pd.Timestamp(exp)-pd.offsets.BDay(1)).date())
+    return {"symbol":r["symbol"],"expiration":exp,"strike":r["strike"],"delta":round(r["delta"],2),"bid":r.get("bid"),"ask":r.get("ask"),
+            "mid":round(r["mid"],2),"cost":round(r["mid"]*100),"spread_pct":round(r["spread_pct"],1) if r.get("spread_pct") is not None else None,
+            "base_hit_at":round(r["mid"]*1.30,2),"exit_by":exit_by}
+
+
+def pe_cont_scan(force=False):
+    if PEC_STATE["running"]: return None
+    PEC_STATE["running"]=True
+    P=lambda x: print(x,flush=True)
+    try:
+        et=_et_now(); today=pd.Timestamp(et.strftime("%Y-%m-%d"))
+        recent,_=discover_recent_earnings(None,2)
+        active=_active_alpaca_us_equity_symbols()
+        syms=[s for s in recent if (active is None or s in active) and str((recent[s] or {}).get("date",""))[:10]>=str((today-pd.Timedelta(days=5)).date())]
+        syms.sort(key=lambda s:_mcap_value((recent.get(s) or {}).get("market_cap")),reverse=True); syms=syms[:80]
+        end=(pd.Timestamp.now(tz="UTC")-pd.Timedelta(minutes=16)).isoformat().replace("+00:00","Z")
+        daily={}; intra={}; vols={}
+        for j in range(0,len(syms),50):
+            grp=",".join(syms[j:j+50])
+            d=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/bars",{"symbols":grp,"timeframe":"1Day","start":(today-pd.Timedelta(days=45)).strftime("%Y-%m-%dT00:00:00Z"),
+                "end":today.strftime("%Y-%m-%dT00:00:00Z"),"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":10000},pages=6)
+            for s_,arr in (d or {}).items(): daily[s_]=arr
+            m=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/bars",{"symbols":grp,"timeframe":"30Min","start":today.strftime("%Y-%m-%dT00:00:00Z"),
+                "end":end,"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":10000},pages=4)
+            for s_,arr in (m or {}).items():
+                intra[s_]=_rth(arr)
+                vols[s_]=0.0
+                for b in arr or []:
+                    try:
+                        tt=pd.Timestamp(b["t"]).tz_convert("America/New_York")
+                        if tt.date()==today.date() and (9,30)<=(tt.hour,tt.minute)<(16,0): vols[s_]+=float(b.get("v") or 0)
+                    except Exception: pass
+        rows=[]; checked=[]
+        for s in syms:
+            meta=recent.get(s) or {}; db=daily.get(s) or []; ib=[b for b in intra.get(s) or [] if b[0].date()==today.date()]
+            if len(db)<21 or not ib: continue
+            prev=db[-1]; prev_d=pd.Timestamp(prev["t"]).tz_convert("America/New_York").normalize().tz_localize(None)
+            e=str(meta.get("date",""))[:10]; tm=str(meta.get("time") or "").lower()
+            amc=("after" in tm or tm in ("amc","post-market")); bmo=("pre" in tm or tm=="bmo")
+            day1=(e==str(today.date()) and not amc) or (e==str(prev_d.date()) and not bmo)
+            if not day1: continue
+            pc=float(prev["c"]); ph=float(prev["h"]); avgv=float(np.mean([float(b["v"]) for b in db[-20:]]))
+            if pc<10 or pc*avgv<20e6: continue
+            hi_=max(b[2] for b in ib); lo_=min(b[3] for b in ib); last=ib[-1][4]
+            vol=vols.get(s,0.0)
+            ok,why=pe_cont_check(pc,ph,hi_,lo_,last,vol,avgv)
+            checked.append(f"{s} {'PASS' if ok else 'no'}: {why[0]}; {why[1]}; {why[2]}; {why[3]}")
+            if not ok: continue
+            try: k=_pe_cont_contract(s,last,today)
+            except Exception as ex: k={"error":str(ex)[:80]}
+            rows.append({"ticker":s,"date":str(today.date()),"report":e,"report_time":meta.get("time"),"last":round(last,2),"prev_close":round(pc,2),
+                         "prev_high":round(ph,2),"day_low":round(lo_,2),"day_high":round(hi_,2),"move_pct":round(100*(last/pc-1),1),"why":why,"contract":k})
+        out={"asof":et.strftime("%Y-%m-%d %H:%M ET"),"date":str(today.date()),"rows":rows,"checked":checked[:40],"reporters":len(syms)}
+        _kv_put("pe-cont-latest",out)
+        log=_kv_get("pe-cont-log",[]) or []
+        have={(x.get("date"),x.get("ticker")) for x in log}
+        for r in rows:
+            k=r.get("contract") or {}
+            if k.get("symbol") and (r["date"],r["ticker"]) not in have:
+                log.append({"date":r["date"],"ticker":r["ticker"],"symbol":k["symbol"],"fill":k["mid"],"exit_by":k["exit_by"],"strike":k["strike"],"expiration":k["expiration"],"outcome":None})
+        _kv_put("pe-cont-log",log[-300:])
+        P(f"[pe-late] {out['asof']} · {len(syms)} recent reporters · {len(rows)} setups · "+(" | ".join(
+            f"{r['ticker']} {r['move_pct']:+.1f}% · {((r.get('contract') or {}).get('expiration') or '')[5:]} ${(r.get('contract') or {}).get('strike')}C ≈ ${(r.get('contract') or {}).get('mid')} (Δ {(r.get('contract') or {}).get('delta')}, spread {(r.get('contract') or {}).get('spread_pct')}%) · half at ${(r.get('contract') or {}).get('base_hit_at')} · out by {(r.get('contract') or {}).get('exit_by')}" for r in rows) or "none"))
+        P("[pe-late checked] "+" | ".join(checked[:25]))
+        return out
+    except Exception as e:
+        P(f"[pe-late error] {e!r}"); return None
+    finally:
+        PEC_STATE["running"]=False
+
+
+def pe_cont_update():
+    """Grade logged picks with the backtest's exit (half +30%, runner stop at fill, out the day before expiry)."""
+    log=_kv_get("pe-cont-log",[]) or []; n=0
+    for x in log:
+        if (x.get("outcome") or {}).get("status")=="closed": continue
+        try:
+            bars=(alpaca_option_daily_bars([x["symbol"]],30) or {}).get(x["symbol"]) or []
+            after=[b for b in bars if str(b.get("t"))[:10]>x["date"]]
+            if not after: continue
+            pct=leg_replay_stock_stop(after,float(x["fill"]),x["exit_by"],{},None,True)
+            done=str(after[-1]["t"])[:10]>=x["exit_by"] or pd.Timestamp.now().normalize()>pd.Timestamp(x["exit_by"])
+            best=max((float(b["h"])/float(x["fill"])-1)*100 for b in after)
+            x["outcome"]={"status":"closed" if done else "open","pct":round(pct,1) if pct is not None else None,"best_pct":round(best),"as_of":str(after[-1]["t"])[:10]}
+            n+=1
+        except Exception: continue
+    _kv_put("pe-cont-log",log)
+    return n
+
+
+def pe_cont_record():
+    log=_kv_get("pe-cont-log",[]) or []
+    cl=[x for x in log if (x.get("outcome") or {}).get("status")=="closed" and x["outcome"].get("pct") is not None]
+    return {"logged":len(log),"closed":len(cl),"wins":sum(1 for x in cl if x["outcome"]["pct"]>0),
+            "avg_pct":round(float(np.mean([x["outcome"]["pct"] for x in cl])),1) if cl else None,"recent":list(reversed(log))[:12]}
+
+
+@app.get("/api/pe-cont")
+def api_pe_cont():
+    return jsonify({"ok":True,"latest":_kv_get("pe-cont-latest",{}) or {},"record":pe_cont_record()})
+
+
+@app.get("/api/pe-cont/print")
+def api_pe_cont_print():
+    if PEC_STATE["running"]: return jsonify({"ok":True,"queued":False})
+    threading.Thread(target=pe_cont_scan,args=(True,),daemon=True,name="pe-cont").start()
+    return jsonify({"ok":True,"queued":True})
+
+
+# ---------------------------------------------------------------------------
 # v38.0 INDEX PULLBACK (SPY / QQQ) -- the backtested version
 # Backtested 2018-2026 in Vela on daily bars ("Version B + Filters 1 & 3"):
 # SPY +9.6R on ~44 setups (69% of half-positions won), QQQ +4.5R (66%); the same
@@ -10004,6 +10151,11 @@ def build_digest(kind="nightly"):
     out.append("[digest trades closed 12d] "+(" | ".join(done[:30]) or "none"))
     lanes_=tr.get("lanes") or []
     out.append("[digest lanes] "+" | ".join(f"{l['lane']} {l.get('wins')}-{l.get('losses')} win {l.get('win_rate')}% avg {l.get('avg_r')}R · +50% premium hit {l.get('tp1_rate')}% of {l.get('tp1_n')} · calls {l.get('long_avg_r')} puts {l.get('short_avg_r')}" for l in lanes_))
+    try:
+        pr=pe_cont_record(); pl=_kv_get("pe-cont-latest",{}) or {}
+        out.append(f"[digest pe-cont] last scan {pl.get('asof')} setups {len(pl.get('rows') or [])} · record closed {pr['closed']} won {pr['wins']} avg {pr['avg_pct']}% · "+" | ".join(
+            f"{x['ticker']} {x['date'][5:]} ${x['strike']}C fill {x['fill']} → {(x.get('outcome') or {}).get('status','pending')} {(x.get('outcome') or {}).get('pct')}" for x in pr["recent"][:8]))
+    except Exception: pass
     sr=get("/api/strangle-record")
     out.append(f"[digest strangles] closed {sr.get('closed')} won {sr.get('wins')} avg {sr.get('avg_pct')}% tp {sr.get('tp_hits')} · by follow-through {json.dumps((sr.get('by') or {}).get('follow_through') or {})} · "+" | ".join(
         f"{x.get('ticker')} {str(x.get('trade_date'))[5:]} {x.get('tenor')} ${(x.get('put') or {}).get('strike')}P/${(x.get('call') or {}).get('strike')}C ft {x.get('follow_through')} → {(x.get('outcome') or {}).get('status')} {(x.get('outcome') or {}).get('pct')}" for x in (sr.get("recent") or [])[:10]))
@@ -10249,6 +10401,9 @@ def nightly_run():
         try:
             ac=get(f"/api/accumulation?budget={budget}"); st["counts"]["accumulation"]=len(ac.get("rows") or [])
         except Exception as e: st["errors"].append(f"accumulation: {e}")
+        st["stage"]="pe continuation"
+        try: st["counts"]["pe_cont_graded"]=pe_cont_update()
+        except Exception as e: st["errors"].append(f"pe continuation: {e}")
         st["stage"]="strangles"
         try:
             st["counts"]["strangles_graded"]=update_strangle_outcomes()
@@ -10381,6 +10536,12 @@ def _nightly_watchdog():
             if et.weekday()<5 and (et.hour*60+et.minute)>=750 and (et.hour*60+et.minute)<=800 and DIGEST_STATE["midday_for"]!=key:
                 DIGEST_STATE["midday_for"]=key
                 threading.Thread(target=print_digest,args=("midday",),daemon=True,name="digest-midday").start()
+        except Exception: pass
+        try:
+            et=_et_now(); key=et.strftime("%Y-%m-%d"); mins=et.hour*60+et.minute
+            if et.weekday()<5 and 900<=mins<=925 and PEC_STATE.get("done_for")!=key and not PEC_STATE["running"]:
+                PEC_STATE["done_for"]=key
+                threading.Thread(target=pe_cont_scan,daemon=True,name="pe-cont").start()
         except Exception: pass
         try:
             close=float(last_market_close_ts()); now=time.time()
@@ -12239,6 +12400,40 @@ body.v32 [hidden]{display:none!important}.v32LogForm input{width:72px;min-height
       <button type="button" data-v32-filter="focus" title="Only the setups with the best record: pullbacks with the trend, failed-bounce puts, and Strong post-earnings strangles">Focus</button><button type="button" data-v32-filter="all" class="on">All</button><button type="button" data-v32-filter="long">Long</button><button type="button" data-v32-filter="short">Short</button><button type="button" data-v32-filter="laggard">Laggards</button><button type="button" data-v32-filter="base">Bases</button><button type="button" data-v32-filter="pead">Earnings drift</button>
      </div>
     </div>
+    <section class="v32Panel v38RotWrap" id="v38Pec"><div class="v32PanelHead"><h2>Post-earnings continuation calls · scan 2:00 pm CT</h2><span id="v38PecSub" class="v32Muted">Loading…</span></div><div id="v38PecCards"></div></section>
+<script>
+(function(){
+ function esc(x){return String(x==null?"":x).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+ function usd(v,d){v=Number(v);return Number.isFinite(v)?"$"+v.toFixed(d==null?2:d):"—"}
+ function card(z){
+  var k=z.contract||{};
+  var contract=k.symbol?'<b class="v32Num">'+esc(k.expiration)+' $'+esc(k.strike)+'C (weekly)</b><span class="v32Num" style="color:#8B97A6">≈ '+usd(k.mid)+' ('+usd(k.cost,0)+') · Δ '+esc(k.delta)+(k.spread_pct!=null?' · spread '+esc(k.spread_pct)+'%':'')+'</span>'+
+    '<div class="v352Order"><div class="v352Head">Plan (premium)</div><div>Buy limit near the mid ≈ '+usd(k.mid)+' before the close today (2:00–2:45 pm CT)</div>'+
+    '<div class="v352Exits"><div>Sell <b>half</b> at '+usd(k.base_hit_at)+' (+30% of your fill)</div><div>Runner: stop at your fill price, out by '+esc(k.exit_by)+' (day before expiration)</div></div>'+
+    '<div class="v352Note">Check the real bid/ask in Webull; skip if it is wider than ~6%</div></div>'
+    :'<b>Contract</b><span class="v32Muted">'+(k.error?'unavailable':'no ~0.30-delta weekly found')+'</span>';
+  var ladder=(typeof v32Ladder==="function")?v32Ladder("bullish",z.prev_high,z.prev_close,z.day_high,z.last):'';
+  return '<article class="v32Card" style="--edge:#3DD68C;margin-bottom:12px">'+
+   '<div><div><span class="v32Tick v32Num">'+esc(z.ticker)+'</span><span class="v32Dir long">CALL</span></div>'+
+   '<div class="v32Lane">Post-earnings continuation · reported '+esc(z.report)+(z.report_time?' ('+esc(z.report_time)+')':'')+'</div>'+
+   '<div class="v32Status" style="color:#3DD68C">Day 1 · '+(z.move_pct>=0?'+':'')+esc(z.move_pct)+'% · last '+usd(z.last)+'</div></div>'+
+   '<div style="min-width:0"><div class="v32Sum">Up after earnings, the dip held above the prior-day high ('+usd(z.prev_high)+') and it is trading off the high: the setup that won 72% in the backtest.</div>'+
+   '<div class="v32Chips">'+(z.why||[]).map(function(w){return '<span>'+esc(w)+'</span>'}).join('')+'</div></div>'+
+   '<div class="v32Right"><div class="v32Contract">'+contract+'</div>'+
+   '<div class="v32Btns"><button type="button" class="v32Btn grow" data-v32-chart="'+esc(z.ticker)+'">Chart</button></div></div></article>';
+ }
+ function load(){
+  var sub=document.getElementById("v38PecSub"), host=document.getElementById("v38PecCards"); if(!host)return;
+  fetch("/api/pe-cont").then(function(r){return r.json()}).then(function(j){
+   var L=(j&&j.latest)||{}, R=(j&&j.record)||{}, rows=L.rows||[];
+   sub.textContent=(L.asof?"last scan "+L.asof:"no scan yet")+" · record: "+(R.closed||0)+" closed, "+(R.wins||0)+" won"+(R.avg_pct!=null?", avg "+R.avg_pct+"%":"");
+   host.innerHTML=rows.length?rows.map(card).join(""):'<div class="v32Muted" style="padding:6px 2px">No setups'+(L.date?' on '+esc(L.date):'')+'. The scan runs at 2:00 pm CT on trading days and looks for stocks on their first day after earnings: up, holding above the prior-day high, off the high, heavy volume.</div>';
+  }).catch(function(){sub.textContent="unavailable"});
+ }
+ if(document.readyState==="complete")load();else window.addEventListener("load",load);
+ document.addEventListener("click",function(e){var t=e.target; if(t&&t.id==="v32Refresh")setTimeout(load,300)});
+})();
+</script>
     <section class="v32Panel v38RotWrap" id="v38Rot"><div class="v32PanelHead"><h2>Rotation setups · backtested lane</h2><span id="v38RotSub" class="v32Muted">Loading…</span></div><div id="v38RotCards"></div></section>
 <script>
 (function(){

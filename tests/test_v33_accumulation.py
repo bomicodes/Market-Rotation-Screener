@@ -749,3 +749,13 @@ def test_leg_replay_stock_stop_half_then_runner():
     sc={"2026-01-05":105.0,"2026-01-06":107.0,"2026-01-07":108.0}
     r=app.leg_replay_stock_stop(days,1.0,"2026-01-07",sc,99.0,True)
     assert abs(r-(0.30+0.70)/2*100)<1e-6
+
+
+def test_pe_cont_check_pass_and_fail():
+    import app
+    ok,why=app.pe_cont_check(100,102,110,104,107,3e6,1e6)
+    assert ok and len(why)==4
+    assert not app.pe_cont_check(100,102,110,101,107,3e6,1e6)[0]   # dipped to the prior high
+    assert not app.pe_cont_check(100,102,110,104,109.5,3e6,1e6)[0] # pinned at the high
+    assert not app.pe_cont_check(100,102,110,104,107,1e6,1e6)[0]   # no volume spike
+    assert not app.pe_cont_check(100,102,110,104,99,3e6,1e6)[0]    # down
