@@ -1,3 +1,6 @@
+v38.20
+- Tonight: rotation setup cards now use the same card layout as the other trades (ticker + grade badge, status, price ladder with the current price, flow/walls, contract box with the premium plan, Chart button, plan details). Call wall inside +1R is flagged. Payload adds the last close.
+
 v38.19 — Tonight page: "Rotation setups · backtested lane" panel at the top of Tonight's plan (A+ / watch leaders and
 laggards with buy-stop, stop, levels, score reasons, walls, flow, sell-by and the weekly contract plan) from /api/rotation-strat.
 
