@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.23"
+APP_VERSION = "38.24"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -4438,7 +4438,7 @@ def auth_required():
 def protect_app():
     # v29: the nightly trigger/status endpoints are public but self-limiting
     # (one run per market close, no data returned beyond run status).
-    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print") or request.path.startswith("/static/"):
+    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print") or request.path.startswith("/static/"):
         return None
     if auth_required():
         if request.path.startswith("/api/"):
@@ -9094,6 +9094,195 @@ def api_backtest_pedir_print():
     if PED_STATE["running"] or time.time()-PED_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
     PED_STATE["last"]=time.time()
     threading.Thread(target=print_pe_dir,daemon=True,name="bt-ped").start()
+    return jsonify({"ok":True,"queued":True})
+
+
+# ---------------------------------------------------------------------------
+# v38.24 POST-EARNINGS PULLBACK -> NEXT-DAY REVERSAL (real OPRA, 2024+)
+# User (11/29): after the IV crush, holders take profits at the open / premarket,
+# the stock pulls back to support on day 1, then reverses the next day.
+# Entries (continuation direction, ~0.30-delta weekly, first Friday 6-12 days after day 1):
+#   A day-1 close; B day-2 close if day 2 closed beyond the day-1 close;
+#   C day-2 buy-stop past the day-1 extreme (30-min bars: option VWAP of the bar that crosses).
+# Exit: half at +30%, runner with a stop at the fill, out the day before expiry.
+# Stock stop variant: out at the close if the stock closes beyond the day-1 low (high for puts).
+# Support on day 1 (calls): low reached the pre-report close (gap fill) / the prior
+# session's high / neither. Log only.
+PEP_STATE={"running":False,"last":0.0}
+
+
+def leg_replay_stock_stop(days, entry, exit_by, stock_close, stop_lvl, up, tp=.30):
+    """Pure. days: option bars after the fill (dict t,h,c). stock_close: {date: close}.
+    Half at +tp, runner stop at fill, exit at expiry-1; if stop_lvl, out at the close
+    when the stock closes beyond it. Returns pct or None."""
+    if entry<=0 or not days: return None
+    half=None; last=entry
+    for b in days:
+        d=str(b["t"])[:10]; hi=float(b["h"]); cl=float(b["c"]); last=cl
+        sc=stock_close.get(d)
+        broke=stop_lvl is not None and sc is not None and ((sc<stop_lvl) if up else (sc>stop_lvl))
+        if half is None and hi>=entry*(1+tp):
+            half=tp
+            if cl<=entry or broke: return half/2*100
+            if d>=str(exit_by)[:10]: return (half+max(cl/entry-1,0))/2*100
+            continue
+        if half is not None:
+            if cl<=entry or broke or d>=str(exit_by)[:10]: return (half+max(cl/entry-1,0))/2*100
+            continue
+        if broke or d>=str(exit_by)[:10]: return (cl/entry-1)*100
+    if half is not None: return (half+max(last/entry-1,0))/2*100
+    return (last/entry-1)*100
+
+
+def print_pe_pull():
+    PEP_STATE["running"]=True
+    P=lambda x: print(x,flush=True)
+    try:
+        LST=dict(ROTATION_BT_LIST)
+        for k,v in ROTATION_OOS_LIST.items(): LST[k]=(LST.get(k,"")+" "+v).strip()
+        names=sorted({t for v in LST.values() for t in v.split()})
+        P(f"[pep] post-earnings pullback -> next-day reversal · real OPRA · {len(names)} names · since 2024-03 · ~0.30-delta weekly · half +30% + runner")
+        today=pd.Timestamp.now().normalize(); end=(pd.Timestamp.now(tz="UTC")-pd.Timedelta(minutes=20)).isoformat().replace("+00:00","Z")
+        recs=[]; miss={"no_chain":0,"err":0}
+        def fetch(syms,start,stop_,tf="1Day"):
+            got={}
+            for j in range(0,len(syms),90):
+                ob=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v1beta1/options/bars",
+                    {"symbols":",".join(syms[j:j+90]),"timeframe":tf,"start":start.strftime("%Y-%m-%dT00:00:00Z"),"end":stop_.strftime("%Y-%m-%dT00:00:00Z"),"limit":10000,"sort":"asc"},pages=4)
+                for s_,arr in (ob or {}).items(): got[s_]=arr
+                time.sleep(0.25)
+            return got
+        def px_on(arr,dstr):
+            b=next((b for b in arr or [] if str(b["t"])[:10]==dstr),None); return float(b["c"]) if b else None
+        def pick(legs,cp,dt=.30):
+            if not legs[cp]: return None
+            L=min(legs[cp],key=lambda x:abs(x[4]-dt)); return L if abs(L[4]-dt)<=.12 else None
+        def chain(t,S,day,exd,dstr):
+            inc1,inc2=_strike_inc(S); ks=set()
+            for inc in (inc1,inc2):
+                for m in np.arange(0.88,1.121,0.01):
+                    K=round(np.round(S*m/inc)*inc,2); ks.add(("C",K)); ks.add(("P",K))
+            got=fetch(sorted({_occ(t,exd,K,cp) for cp,K in ks}),day-pd.Timedelta(days=1),exd+pd.Timedelta(days=1))
+            T=max(1,(exd-day).days)/365.0; legs={"C":[],"P":[]}
+            for s_,arr in got.items():
+                p_=_occ_parse(s_); px=px_on(arr,dstr)
+                if not p_ or not px or px<=0.03: continue
+                cp="C" if p_["type"]=="call" else "P"; iv=_iv_any(cp,px,S,p_["strike"],T)
+                if not iv: continue
+                dl=_bs_delta_call(S,p_["strike"],T,iv); dl=dl if cp=="C" else 1-dl
+                legs[cp].append((s_,p_["strike"],px,iv,dl))
+            return got,legs
+        for t in names:
+            try:
+                df=_yf_download_retry(t,"5y","1d",timeout=20,attempts=2)
+                if df is None or len(df)<300: continue
+                df=df.dropna(subset=["Open","High","Low","Close","Volume"])
+                idx=df.index; v=df["Volume"].astype(float).values
+                E=_bt_earnings(t)
+                try: E=sorted(set(E)|{pd.Timestamp(x).normalize() for x in (earnings_dates_cached(t) or [])})
+                except Exception: pass
+                ev=[]
+                for e in E:
+                    if e<pd.Timestamp("2024-02-20") or e>=today-pd.Timedelta(days=14): continue
+                    i0=event_session_index(df,e)
+                    if i0 is None or i0<70 or i0>=len(df)-9: continue
+                    i=confirm_day1_index(df,i0)
+                    if idx[i]<pd.Timestamp("2024-03-01"): continue
+                    bv=float(np.nanmean(v[max(0,i-21):i-1]))
+                    if bv<=0 or v[i]/bv<1.5: continue
+                    ev.append((pd.Timestamp(idx[i-1]).normalize(),pd.Timestamp(idx[i]).normalize(),pd.Timestamp(idx[i+1]).normalize()))
+                if not ev: continue
+                sb=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/{t}/bars",
+                    {"timeframe":"1Day","start":"2024-02-01T00:00:00Z","end":end,"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":10000,"sort":"asc"},pages=3)
+                rb={pd.Timestamp(b["t"]).tz_convert("America/New_York").normalize().tz_localize(None):b for b in sb or []}
+                rdates=sorted(rb)
+                for d0,d1,d2 in ev:
+                    if d0 not in rb or d1 not in rb or d2 not in rb: continue
+                    k0=rdates.index(d0); pm=rb[rdates[k0-1]] if k0>0 else None
+                    b0,b1,b2=rb[d0],rb[d1],rb[d2]
+                    S0=float(b0["c"]); o1,h1,l1,c1=(float(b1[x]) for x in "ohlc"); h2,l2,c2=(float(b2[x]) for x in "hlc")
+                    up=c1>=S0; r1=c1/S0-1
+                    rng=max(h1-l1,1e-9); loc=((c1-l1)/rng) if up else ((h1-c1)/rng)
+                    if up:
+                        sup="gap fill" if l1<=S0*1.005 else ("prior high" if l1<=float(b0["h"])*1.005 else "none")
+                    else:
+                        sup="gap fill" if h1>=S0*0.995 else ("prior low" if h1>=float(b0["l"])*0.995 else "none")
+                    ds1,ds2=str(d1.date()),str(d2.date())
+                    ex=next((d1+pd.Timedelta(days=k) for k in range(6,13) if (d1+pd.Timedelta(days=k)).weekday()==4),None)
+                    got=None
+                    for exd in (ex,ex-pd.Timedelta(days=1)):
+                        got,legs=chain(t,c1,d1,exd,ds1)
+                        if got: exb=str((exd-pd.Timedelta(days=1)).date()); break
+                    if not got: miss["no_chain"]+=1; continue
+                    cp="C" if up else "P"; L=pick(legs,cp)
+                    if not L: miss["no_chain"]+=1; continue
+                    sclose={str(d.date()):float(rb[d]["c"]) for d in rdates if d>=d1}
+                    stop_lvl=l1 if up else h1
+                    bars=got.get(L[0]) or []
+                    out={}
+                    aft1=[b for b in bars if str(b["t"])[:10]>ds1]
+                    out["A"]=(leg_replay_stock_stop(aft1,L[2],exb,sclose,None,up),leg_replay_stock_stop(aft1,L[2],exb,sclose,stop_lvl,up))
+                    conf2=(c2>c1) if up else (c2<c1)
+                    if conf2:
+                        # B: day-2 close, contract re-picked from the same expiry at day-2 prices
+                        legs2={"C":[],"P":[]}; T2=max(1,(pd.Timestamp(exb)+pd.Timedelta(days=1)-d2).days)/365.0
+                        for s_,arr in got.items():
+                            p_=_occ_parse(s_); px=px_on(arr,ds2)
+                            if not p_ or not px or px<=0.03: continue
+                            cpx="C" if p_["type"]=="call" else "P"; iv=_iv_any(cpx,px,c2,p_["strike"],T2)
+                            if not iv: continue
+                            dl=_bs_delta_call(c2,p_["strike"],T2,iv); dl=dl if cpx=="C" else 1-dl
+                            legs2[cpx].append((s_,p_["strike"],px,iv,dl))
+                        L2=pick(legs2,cp)
+                        if L2:
+                            aft2=[b for b in (got.get(L2[0]) or []) if str(b["t"])[:10]>ds2]
+                            out["B"]=(leg_replay_stock_stop(aft2,L2[2],exb,sclose,None,up),leg_replay_stock_stop(aft2,L2[2],exb,sclose,stop_lvl,up))
+                    trig=(h2>h1) if up else (l2<l1)
+                    if trig:
+                        s30=_rth(_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/{t}/bars",
+                            {"timeframe":"30Min","start":(d2-pd.Timedelta(hours=2)).strftime("%Y-%m-%dT00:00:00Z"),"end":(d2+pd.Timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z"),"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":1000,"sort":"asc"},pages=1))
+                        o30=_rth((fetch([L[0]],d2-pd.Timedelta(hours=2),d2+pd.Timedelta(days=1),"30Min").get(L[0])) or [])
+                        tb=next((b for b in s30 if b[0].date()==d2.date() and ((b[2]>h1) if up else (b[3]<l1))),None)
+                        if tb:
+                            fill=_opt_price_at(o30,tb[0])
+                            if fill and fill>0.03:
+                                rest=[x for x in o30 if x[0]>tb[0] and x[0].date()==d2.date()]
+                                hi_rest=max([x[2] for x in rest],default=0)
+                                day2_close=(rest[-1][4] if rest else fill)
+                                synth={"t":ds2,"h":hi_rest if rest else fill,"c":day2_close}
+                                aftC=[synth]+[b for b in bars if str(b["t"])[:10]>ds2]
+                                out["C"]=(leg_replay_stock_stop(aftC,fill,exb,sclose,None,up),leg_replay_stock_stop(aftC,fill,exb,sclose,stop_lvl,up))
+                    recs.append({"t":t,"d":d1,"up":up,"r1":r1,"loc":loc,"sup":sup,"conf2":conf2,"trig":trig,"out":out,"year":d1.year})
+            except Exception as e:
+                miss["err"]+=1; P(f"[pep] {t} error {e!r}"[:160])
+        P(f"[pep] {len(recs)} reports (volume spike) · up {sum(r['up'] for r in recs)} / down {sum(not r['up'] for r in recs)} · skipped no chain {miss['no_chain']}, errors {miss['err']}")
+        def summ(rows,ent,stp):
+            p=[r["out"][ent][stp] for r in rows if ent in r["out"] and r["out"][ent][stp] is not None]
+            if len(p)<5: return f"n {len(p)}"
+            return f"n {len(p)} · win {100*np.mean([x>0 for x in p]):.0f}% · avg {np.mean(p):+.1f}% · net {np.mean([_pe_net(x,.025) for x in p]):+.1f}%"
+        def block(tag,rows):
+            P(f"[pep {tag}] "+" | ".join(f"{e}: {summ(rows,e,0)} · stock stop {summ(rows,e,1).split(' · ',1)[-1]}" for e in ("A","B","C")))
+        for dirn,lab in ((True,"calls (up day 1)"),(False,"puts (down day 1)")):
+            R=[r for r in recs if r["up"]==dirn]
+            block(f"{lab} all",R)
+            for s_ in sorted({r["sup"] for r in R}): block(f"{lab} support={s_}",[r for r in R if r["sup"]==s_])
+            for nm,f in (("faded (bottom 40%)",lambda r:r["loc"]<=.4),("mid",lambda r:.4<r["loc"]<.75),("held (top 25%)",lambda r:r["loc"]>=.75)):
+                block(f"{lab} close={nm}",[r for r in R if f(r)])
+            block(f"{lab} pulled back to support & faded",[r for r in R if r["sup"]!="none" and r["loc"]<=.6])
+            for y in sorted({r["year"] for r in R}): block(f"{lab} year={y}",[r for r in R if r["year"]==y])
+            P(f"[pep {lab}] day 2 confirmed (closed past day 1) {100*np.mean([r['conf2'] for r in R]):.0f}% · day 2 broke the day-1 extreme {100*np.mean([r['trig'] for r in R]):.0f}%")
+        P("[pep] done")
+    except Exception as e:
+        P(f"[pep error] {e!r}")
+    finally:
+        PEP_STATE["running"]=False
+
+
+@app.get("/api/backtest/pepull/print")
+def api_backtest_pepull_print():
+    if PEP_STATE["running"] or time.time()-PEP_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
+    PEP_STATE["last"]=time.time()
+    threading.Thread(target=print_pe_pull,daemon=True,name="bt-pep").start()
     return jsonify({"ok":True,"queued":True})
 
 

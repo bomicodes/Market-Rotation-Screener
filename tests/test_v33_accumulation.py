@@ -733,3 +733,19 @@ def test_single_leg_replay_stop_on_close():
     import app
     bars=[{"t":"2026-01-05","h":1.05,"c":0.55}]
     assert abs(app.single_leg_replay(bars,1.0,"2026-01-02","2026-01-09",.30,-.40,5)-(-45.0))<1e-6
+
+
+def test_leg_replay_stock_stop_exits_on_break():
+    import app
+    days=[{"t":"2026-01-05","h":1.1,"c":0.9},{"t":"2026-01-06","h":1.0,"c":0.7}]
+    sc={"2026-01-05":101.0,"2026-01-06":98.0}
+    assert abs(app.leg_replay_stock_stop(days,1.0,"2026-01-09",sc,99.0,True)-(-30.0))<1e-6
+    assert abs(app.leg_replay_stock_stop(days,1.0,"2026-01-09",sc,None,True)-(-30.0))<1e-6
+
+
+def test_leg_replay_stock_stop_half_then_runner():
+    import app
+    days=[{"t":"2026-01-05","h":1.4,"c":1.35},{"t":"2026-01-06","h":1.9,"c":1.8},{"t":"2026-01-07","h":1.9,"c":1.7}]
+    sc={"2026-01-05":105.0,"2026-01-06":107.0,"2026-01-07":108.0}
+    r=app.leg_replay_stock_stop(days,1.0,"2026-01-07",sc,99.0,True)
+    assert abs(r-(0.30+0.70)/2*100)<1e-6

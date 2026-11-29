@@ -1,3 +1,6 @@
+v38.24
+- Post-earnings pullback -> next-day reversal test on real OPRA (/api/backtest/pepull/print, workflow kind=pepull): entries at the day-1 close, the day-2 close (if confirmed) and a day-2 buy-stop past the day-1 extreme (30-min bars), with and without a day-1 low stock stop; slices by support touched, close location and year. Server log only.
+
 v38.23
 - Post-earnings single-leg test on real OPRA prices (/api/backtest/pedir/print, workflow kind=pedir): reversal vs continuation weekly calls/puts bought at the day-1 close, sliced by day-1 move vs the pre-report straddle (expected move), IV crush, close location and direction. Server log only.
 
