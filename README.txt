@@ -1,3 +1,6 @@
+v38.26
+- Live lane: post-earnings continuation calls. Late-day scan at ~15:00 ET on trading days (watchdog; also GET /api/pe-cont/print): day-1 names that are up vs the pre-report close, low held above the prior-day high, off the high, volume >=1.2x a normal day by 3 pm; ~0.30-delta weekly call (first Friday 6-12 days out); plan half at +30%, runner stop at fill, out the day before expiry. KV pe-cont-latest / pe-cont-log, Render log [pe-late], nightly grading, digest [digest pe-cont], Tonight panel. /api/pe-cont.
+
 v38.25
 - Post-earnings continuation calls, executable entries on real OPRA 30-min bars (/api/backtest/peexec/print, workflow kind=peexec): day-1 3:30 ET, day-2 open, day-2 limit at the day-1 closing premium, day-2 3:30 ET if green. Server log only.
 
