@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.16.1"
+APP_VERSION = "38.17"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -7594,6 +7594,17 @@ ROTATION_BT_LIST={"XLK":"AAPL MSFT AMD ORCL CSCO ADBE QCOM TXN NVDA INTC","XLF":
                   "XLV":"UNH ABBV MRK TMO AMGN BMY CVS LLY PFE","XLI":"GE HON UNP DE LMT UPS MMM CAT BA",
                   "XLY":"AMZN TSLA HD MCD SBUX LOW TGT NKE","XLE":"XOM CVX COP SLB EOG","XLP":"PG KO PEP WMT COST",
                   "XLC":"GOOGL META NFLX DIS VZ","XLU":"NEE DUK SO","XLB":"LIN FCX NUE"}
+# v38.17 out-of-sample universe: liquid S&P 500 names NOT in ROTATION_BT_LIST (never used for tuning)
+ROTATION_OOS_LIST={"XLK":"AVGO CRM ACN IBM INTU NOW AMAT MU LRCX KLAC ADI PANW SNPS CDNS ANET APH MSI FTNT",
+                   "XLF":"BLK SPGI CB PGR MMC ICE CME PNC USB TFC COF MET AIG TRV AFL BK",
+                   "XLV":"ISRG DHR ABT SYK MDT GILD VRTX REGN CI ELV ZTS BSX HCA BDX",
+                   "XLI":"RTX ETN ITW EMR NOC GD CSX NSC FDX WM PH CMI PCAR ROK",
+                   "XLY":"BKNG TJX CMG ORLY AZO MAR HLT ROST YUM F GM EBAY DPZ",
+                   "XLE":"PSX MPC VLO OXY HAL DVN KMI WMB OKE",
+                   "XLP":"MDLZ CL MO PM KMB GIS KHC STZ SYY HSY KR",
+                   "XLC":"CMCSA T TMUS CHTR EA TTWO OMC",
+                   "XLU":"AEP D EXC SRE XEL PEG ED WEC",
+                   "XLB":"SHW APD ECL DD NEM PPG VMC MLM"}
 BT_STATE={"last":0.0,"running":False}
 
 
@@ -7754,17 +7765,18 @@ def _score_nocp(z):
     return 3*bool(z.get("ftfc"))+2*(z.get("eb")=="post")+1*(z.get("ud") is not None and z["ud"]<=1.4)
 
 
-def print_rotation_backtest():
+def print_rotation_backtest(universe="in"):
+    LST=ROTATION_OOS_LIST if universe=="oos" else ROTATION_BT_LIST
     BT_STATE["running"]=True
-    P=lambda x: print(x,flush=True)
+    P=lambda x: print(("[OOS] " if universe=="oos" else "")+x,flush=True)
     try:
-        etfs=list(ROTATION_BT_LIST)
+        etfs=list(LST)
         data={t:_yf_download_retry(t,"10y","1d",timeout=20,attempts=2) for t in etfs+["SPY"]}
-        names=[t for v in ROTATION_BT_LIST.values() for t in v.split()]
+        names=[t for v in LST.values() for t in v.split()]
         for t in names: data[t]=_yf_download_retry(t,"10y","1d",timeout=20,attempts=2)
         breadth,rank,run=_rotation_ctx(data,etfs,names)
         trades=[]
-        for etf,nm in ROTATION_BT_LIST.items():
+        for etf,nm in LST.items():
             for t in nm.split():
                 try:
                     df=data.get(t)
@@ -7837,7 +7849,8 @@ def api_backtest_rotation_print():
         return jsonify({"ok":True,"queued":True})
     if BT_STATE["running"] or time.time()-BT_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
     BT_STATE["last"]=time.time()
-    threading.Thread(target=print_rotation_backtest,daemon=True,name="bt-rot").start()
+    uni="oos" if request.args.get("universe")=="oos" else "in"
+    threading.Thread(target=print_rotation_backtest,args=(uni,),daemon=True,name="bt-rot").start()
     return jsonify({"ok":True,"queued":True})
 
 
@@ -8091,6 +8104,9 @@ def _r6(d, pos):
     z={"ftfc":d.get("ftfc"),"eb":d.get("earn_bucket"),"ud":d.get("ud"),"cp5":(pos or {}).get("cp5"),"mode":d.get("mode"),
        "spy50":d.get("spy50"),"breadth":d.get("breadth"),"rank":d.get("rank"),"run":d.get("run")}
     z["score"]=_score_nocp(z)+(1 if z["cp5"] is not None and z["cp5"]<=1.8 else 0)
+    weak=1 if (z.get("breadth") is not None and z["breadth"]<=0.6) else 0
+    z["tier4"]=(_score_nocp(z)+weak)>=4
+    z["setup"]=3*bool(z.get("ftfc"))+(1 if z.get("ud") is not None and z["ud"]<=1.4 else 0)+weak+(1 if z["cp5"] is not None and z["cp5"]<=1.8 else 0)
     return z
 
 
@@ -8221,21 +8237,22 @@ def _opt_bucket_line(name, rows, key="opt_ret"):
     return f"{name}: n {len(v)} win {100*w/len(v):.0f}% avg {100*np.mean(v):+.0f}% median {100*np.median(v):+.0f}%"
 
 
-def print_options_backtest():
+def print_options_backtest(universe="in"):
     global SPREAD_TABLE
+    LST=ROTATION_OOS_LIST if universe=="oos" else ROTATION_BT_LIST
     OPT_BT_STATE["running"]=True
     try:
-        names=[t for v in ROTATION_BT_LIST.values() for t in v.split()]
+        names=[t for v in LST.values() for t in v.split()]
         SPREAD_TABLE,npts=[],0
         if False: print("[bt opt] SPREAD calibration from live weekly call quotes ("+str(npts)+" contracts, "+ALPACA_OPTIONS_FEED+" feed): "+
               " · ".join(f"${lo:g}-{'' if hi>1e8 else f'${hi:g}'} mid: half-spread ${h_:.3f} (n {n})" for lo,hi,h_,n in SPREAD_TABLE),flush=True)
-        etfs=list(ROTATION_BT_LIST)+["SPY"]
+        etfs=list(LST)+["SPY"]
         data={x:_yf_download_retry(x,"10y","1d",timeout=20,attempts=2) for x in etfs}
-        _nm=[t for v in ROTATION_BT_LIST.values() for t in v.split()]
+        _nm=[t for v in LST.values() for t in v.split()]
         for _t in _nm: data[_t]=_yf_download_retry(_t,"10y","1d",timeout=20,attempts=2)
-        _br,_rk,_rn=_rotation_ctx(data,list(ROTATION_BT_LIST),_nm)
+        _br,_rk,_rn=_rotation_ctx(data,list(LST),_nm)
         allr=[]
-        for etf,names in ROTATION_BT_LIST.items():
+        for etf,names in LST.items():
             for t in names.split():
                 try:
                     data[t]=_yf_download_retry(t,"10y","1d",timeout=20,attempts=2)
@@ -8245,7 +8262,7 @@ def print_options_backtest():
                     print(f"[bt opt prog] {t} rows {len(rows)}",flush=True)
                 except Exception as e:
                     print(f"[bt opt err] {t} {e!r}"[:200],flush=True)
-        P=lambda s: print("[bt opt] "+s,flush=True)
+        P=lambda s: print(("[OOS] " if universe=="oos" else "")+"[bt opt] "+s,flush=True)
         for sp_pct in SPREAD_LEVELS:
             for base_ in ("all out +30%","half +30% runner"):
                 pname=f"{base_} @ {sp_pct*100:g}% half-spread"; rr=[r for r in allr if r.get("sens") and r["plan"]==pname]
@@ -8262,6 +8279,9 @@ def print_options_backtest():
                 sh("leaders rotating in early (1-10)",[r for r in Ld if r.get("run") is not None and 1<=r["run"]<=10]); sh("leaders rotating in late (26+)",[r for r in Ld if (r.get("run") or 0)>=26])
                 sh("leaders A+ & SPY above 50d",[r for r in Ld if r["score"]>=5 and r.get("spy50")])
                 sh("laggards SPY above 50d",[r for r in Gd if r.get("spy50") is True]); sh("laggards post-earnings",[r for r in Gd if r.get("eb")=="post"])
+                sh("leaders A+ (tier 4+)",[r for r in Ld if r.get("tier4")]); sh("leaders A+ or A (tier 4+ or setup 4+)",[r for r in Ld if r.get("tier4") or (r.get("setup") or 0)>=4])
+                sh("leaders watch",[r for r in Ld if not (r.get("tier4") or (r.get("setup") or 0)>=4)])
+                sh("laggards A (setup 2+)",[r for r in Gd if (r.get("setup") or 0)>=2]); sh("laggards watch",[r for r in Gd if (r.get("setup") or 0)<2])
         for vname,_,_,_ in OPT_BT_VARIANTS:
             for sp_pct in SPREAD_LEVELS:
                 for base_ in ("all out +30%","half +30% runner"):
@@ -8356,7 +8376,8 @@ def print_options_backtest():
 def api_backtest_options_print():
     if OPT_BT_STATE["running"] or BT_STATE["running"] or time.time()-OPT_BT_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
     OPT_BT_STATE["last"]=time.time()
-    threading.Thread(target=print_options_backtest,daemon=True,name="bt-opt").start()
+    uni="oos" if request.args.get("universe")=="oos" else "in"
+    threading.Thread(target=print_options_backtest,args=(uni,),daemon=True,name="bt-opt").start()
     return jsonify({"ok":True,"queued":True})
 
 

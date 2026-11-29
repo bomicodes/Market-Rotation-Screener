@@ -1,3 +1,6 @@
+v38.17 — out-of-sample universe (ROTATION_OOS_LIST, ~120 liquid S&P 500 names never used for tuning) for the stock and
+options backtests (?universe=oos; workflow kind rotation_oos / options_oos), with A+/A/watch tier splits.
+
 v38.15 — rotation lane: A+ tier (tier score 4+: FTFC 3, fresh earnings 2, quiet volume 1, weak breadth 1) vs watch;
 market breadth (share of the scanned universe above its 50-day) with +1 when <=60%; a laggard lane (2+ pts behind its sector,
 below its RS average, above its 50-day, sector rotating in; 2D or 2D-1 entry; sell ALL at +30%), logged as lane rotation_laggard.
