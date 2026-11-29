@@ -1,3 +1,6 @@
+v38.21
+- Post-earnings move study (/api/backtest/pe/print, workflow kind=pe): calendar-vs-volume-spike check, moves after the day-1 close vs normal days, modeled 1-week 25-delta strangle with the lane's rules at three IV assumptions, slices by follow-through grade / day-1 size / close, per-ticker history, and the next 14 days of reporters. Server log only.
+
 v38.20
 - Tonight: rotation setup cards now use the same card layout as the other trades (ticker + grade badge, status, price ladder with the current price, flow/walls, contract box with the premium plan, Chart button, plan details). Call wall inside +1R is flagged. Payload adds the last close.
 

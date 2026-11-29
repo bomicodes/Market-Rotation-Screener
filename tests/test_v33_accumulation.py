@@ -691,3 +691,18 @@ def test_v3816_setup_score():
     z={"ftfc_full":True,"ud":1.2,"cp5":3.0,"weak_breadth":False}
     assert A._rotation_setup_score(z)==4 and A._rotation_setup_score({"ftfc_full":True,"cp5":1.5})==4
     assert A._rotation_setup_score({"ud":1.0,"weak_breadth":True})==2
+
+
+def test_pe_strangle_replay_takes_profit_on_big_move():
+    import numpy as np, app
+    c=np.array([100.0]*10); h=c.copy(); l=c.copy()
+    h[6]=115.0
+    out=app.pe_strangle_replay(h,l,c,5,0.30,tstop=2)
+    assert out is not None and out[1]=="call tp" and out[0]>0
+
+
+def test_pe_strangle_replay_time_stop_loses_on_flat_stock():
+    import numpy as np, app
+    c=np.array([100.0]*12); h=c+0.2; l=c-0.2
+    out=app.pe_strangle_replay(h,l,c,3,0.30,tstop=2)
+    assert out is not None and out[1] in ("time","stop") and out[0]<0
