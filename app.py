@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.30"
+APP_VERSION = "38.31"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -12824,11 +12824,12 @@ body.v32 [hidden]{display:none!important}.v32LogForm input{width:72px;min-height
 </div>
 
 <div id="rotation" class="view active">
-  <div class="panel topSetupsPanel">
+  <!-- v38.31: old Top Setups / Speculative Signals panels removed from view (untested scores; user 11/29). Kept in the DOM, hidden, because other code reads them. -->
+  <div class="panel topSetupsPanel" id="topSetupsPanel" hidden style="display:none">
     <div class="dashTopline"><div><span class="dashTitle">★ TOP SETUPS</span><span class="note" style="margin-left:8px">Automatic market-wide scan · click a setup to dive deeper</span></div><div style="display:flex;align-items:center;gap:8px"><button class="secondary" style="padding:5px 8px;font-size:9px" onclick="runAutomaticTopSetups(true)">↻ Scan all</button><span id="topSetupsStatus" class="note">Waiting for market data</span> <button class="secondary" id="loadTopSetups" type="button">Load Top Setups</button></div></div>
     <div id="topSetupsGrid" class="topSetupsGrid"><div class="topSetupsEmpty">Automatic scan starts after market data loads.</div></div>
   </div>
-  <details class="panel topSetupsPanel" id="speculativeSignalsPanel" open>
+  <details class="panel topSetupsPanel" id="speculativeSignalsPanel" hidden style="display:none">
     <summary class="dashTopline" style="cursor:pointer;list-style:none">
       <div><span class="dashTitle">◔ SPECULATIVE SIGNALS</span><span class="note" style="margin-left:8px">Not yet A-quality confirmed — RRG early-turn (still Lagging, tail turning NE) and unusual sampled large-print activity, each tagged by source. Auto-collapses when Top Setups already has good picks.</span></div>
     </summary>
