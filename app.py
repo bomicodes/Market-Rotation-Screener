@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.31"
+APP_VERSION = "38.32"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -18407,6 +18407,36 @@ const _v32ShowV37=v32Show;
 v32Show=function(name,tool){const o=_v32ShowV37(name,tool);
  try{if(name==="catalysts"){v37RenderCatalysts();if(!window.__catalysts)v37LoadCatalysts()}if(name==="earnings")v37RenderPead()}catch(e){}return o};
 setTimeout(async()=>{try{await window.__v349Gate;v37LoadCatalysts()}catch(e){}},4500);
+</script>
+<script>
+// v38.32: Tonight shows only the backtested lanes (user 11/29: "clean up the front page").
+// Hidden: the old idea cards and the Focus box (both live in #v32Cards), the Focus/All filters,
+// and the old strangle side panel. The Track record box lists only the tested lanes.
+(function(){
+ var TESTED={"rotation_strat":"Rotation leaders","rotation_laggard":"Rotation laggards","index_pullback":"Index pullback (SPY/QQQ)"};
+ function hideOld(){
+  try{
+   var plan=document.querySelector('[data-v32="tonight"] .v32Plan');
+   if(plan){var seg=plan.querySelector('.v32Title .v32Seg'); if(seg) seg.style.display="none";}
+   ["v32Cards","v32Filtered"].forEach(function(id){var el=document.getElementById(id); if(el){el.style.display="none"; el.setAttribute("aria-hidden","true");}});
+   document.querySelectorAll('[data-v32="tonight"] .v32Side .v32Panel').forEach(function(p){var h=p.querySelector('h2'); if(h&&/strangle/i.test(h.textContent)) p.style.display="none";});
+   var sub=document.getElementById("v32PlanSub"); if(sub) sub.textContent="Backtested lanes only";
+  }catch(e){}
+ }
+ function recMini(){
+  var el=document.getElementById("v32RecMini"); if(!el) return; var tr=window.__trackRecord; if(!tr) return;
+  var L=(tr.lanes||[]).filter(function(l){return TESTED[l.lane]});
+  el.innerHTML=L.length?L.map(function(l){return '<div style="display:grid;grid-template-columns:minmax(0,1fr) 70px 70px;gap:8px;font-size:13px;color:#E6EDF3"><span>'+TESTED[l.lane]+'</span><span class="v32Num" style="text-align:right">'+(l.win_rate==null?"—":l.win_rate+"%")+'</span><span class="v32Num v32Muted" style="text-align:right">'+(l.wins||0)+'-'+(l.losses||0)+'</span></div>'}).join("")
+   :'<div style="font-size:13px">No closed trades yet in the tested lanes. The post-earnings record is in its own section.</div>';
+ }
+ function patch(){
+  if(typeof v32RenderRecMini==="function"&&!v32RenderRecMini.__v3832){var o=v32RenderRecMini;v32RenderRecMini=function(){var r;try{r=o.apply(this,arguments)}catch(e){}recMini();return r};v32RenderRecMini.__v3832=true;}
+  if(typeof v32RenderTonight==="function"&&!v32RenderTonight.__v3832){var t=v32RenderTonight;v32RenderTonight=function(){var r;try{r=t.apply(this,arguments)}catch(e){}hideOld();return r};v32RenderTonight.__v3832=true;}
+  hideOld(); recMini();
+ }
+ if(document.readyState==="complete")patch();else window.addEventListener("load",patch);
+ setTimeout(patch,4000); setTimeout(patch,9000);
+})();
 </script>
 """
 @app.errorhandler(500)

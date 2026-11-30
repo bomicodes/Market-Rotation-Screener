@@ -1,3 +1,6 @@
+v38.32
+- Tonight cleaned up: only the backtested lanes. Hidden: old idea cards and the Focus box (#v32Cards), the Focus/All filters, and the old strangle side panel. Track record box lists only rotation leaders/laggards and index pullback. Old lanes still log in the background.
+
 v38.31
 - Removed the old Top Setups and Speculative Signals panels from the Rotation view (hidden; the data still loads for other code). Their scores were never backtested.
 
