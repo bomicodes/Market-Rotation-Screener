@@ -1,3 +1,6 @@
+v38.31
+- Removed the old Top Setups and Speculative Signals panels from the Rotation view (hidden; the data still loads for other code). Their scores were never backtested.
+
 v38.30
 - Fix: the rotation payload now carries the last close (v38.20 put it in the wrong scan), so rotation cards show the 'now' marker on the price bar and how far the trigger is. Cache rotstrat-v3830.
 
