@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.33"
+APP_VERSION = "38.34"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -4438,7 +4438,7 @@ def auth_required():
 def protect_app():
     # v29: the nightly trigger/status endpoints are public but self-limiting
     # (one run per market close, no data returned beyond run status).
-    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print", "/api/pe-cont/print", "/api/backtest/pestr/print") or request.path.startswith("/static/"):
+    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print", "/api/pe-cont/print", "/api/backtest/pestr/print", "/api/backtest/freq/print") or request.path.startswith("/static/"):
         return None
     if auth_required():
         if request.path.startswith("/api/"):
@@ -7615,7 +7615,7 @@ ROTATION_OOS_LIST={"XLK":"AVGO CRM ACN IBM INTU NOW AMAT MU LRCX KLAC ADI PANW S
 BT_STATE={"last":0.0,"running":False}
 
 
-def rotation_strat_backtest(df, sec, spy, earnings=None, start="2018-01-01", weekly=True, risk_usd=1000.0, max_hold=15, earn_window=16, intrabar="tv", log=None, earn_mode="skip", ftfc=None, vp_min_room=None, mode="leader", ctx=None):
+def rotation_strat_backtest(df, sec, spy, earnings=None, start="2018-01-01", weekly=True, risk_usd=1000.0, max_hold=15, earn_window=16, intrabar="tv", log=None, earn_mode="skip", ftfc=None, vp_min_room=None, mode="leader", ctx=None, trigger_days=1):
     """Pure. Replays the rotation STRAT rules bar by bar; one trade at a time.
     Exit B: half at +0.5R (planned risk), stop to break-even, rest at 2R or the
     15-session time stop; on any bar the stop is checked first; on the fill bar
@@ -7671,8 +7671,13 @@ def rotation_strat_backtest(df, sec, spy, earnings=None, start="2018-01-01", wee
             else:
                 skipped+=1; i+=1; continue
         entry=h[i]+.01; stop=l[i]; risk=entry-stop
-        j=i+1
-        if risk<=0 or h[j]<entry: i+=1; continue
+        # v38.34: the buy-stop can stay live for trigger_days sessions; cancelled if a bar
+        # trades through the stop before any bar reaches the entry.
+        j=None
+        for jj in range(i+1,min(n,i+1+max(1,int(trigger_days)))):
+            if h[jj]>=entry: j=jj; break
+            if l[jj]<=stop: break
+        if risk<=0 or j is None: i+=1; continue
         qty=int(risk_usd//risk); qty-=qty%2
         if qty<2: i+=1; continue
         half_px=entry+.5*risk; tgt=entry+2*risk; q=qty//2
@@ -7714,7 +7719,7 @@ def rotation_strat_backtest(df, sec, spy, earnings=None, start="2018-01-01", wee
             if open1: tr.append((c[k]-fill)*q)
             if open2: tr.append((c[k]-fill)*q)
             halves+=tr; tsum.append(sum(tr))
-            if log is not None: log.append((str(idx[j].date()),str(idx[k].date()),round(fill,2),[round(x) for x in tr],{"ftfc":all(ffl.values()) if ffl else None,"vp_room":vpr,"earn_bucket":_earn_bucket(idx,E,i),"ud":_ud_ratio(c,vol,i),"mode":mode,**_ctx_at(ctx,idx[i],P,i),"sig":str(idx[i].date()),"entry":float(entry),"stop":float(stop),"half":float(half_px),"tgt":float(tgt),"cap":str(idx[last].date()),"adj_close":float(c[i])}))
+            if log is not None: log.append((str(idx[j].date()),str(idx[k].date()),round(fill,2),[round(x) for x in tr],{"ftfc":all(ffl.values()) if ffl else None,"vp_room":vpr,"earn_bucket":_earn_bucket(idx,E,i),"ud":_ud_ratio(c,vol,i),"mode":mode,**_ctx_at(ctx,idx[i],P,i),"sig":str(idx[i].date()),"entry":float(entry),"stop":float(stop),"half":float(half_px),"tgt":float(tgt),"cap":str(idx[last].date()),"adj_close":float(c[i]),"wait":int(j-i)}))
             i=k+1; continue
         fill=max(o[j],entry)
         if fill<=stop: i+=1; continue
@@ -9743,6 +9748,84 @@ def api_backtest_pestr_print():
     if PSE_STATE["running"] or time.time()-PSE_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
     PSE_STATE["last"]=time.time()
     threading.Thread(target=print_pe_strangle_exec,daemon=True,name="bt-pse").start()
+    return jsonify({"ok":True,"queued":True})
+
+
+# ---------------------------------------------------------------------------
+# v38.34 TRADE FREQUENCY + TRIGGER WINDOW (rotation lane, both universes, 2018+)
+# User (12/1): "Our scanner isn't picking up trades like I thought it would." Counts how
+# many trades a week the rotation lane produces (leaders, A+ proxy, laggards), in normal
+# vs below-50-day markets, and tests a 2-3 session trigger window (cancelled if the stop
+# trades first). Log only.
+FQ_STATE={"running":False,"last":0.0}
+
+
+def print_rotation_freq():
+    FQ_STATE["running"]=True
+    P=lambda x: print(x,flush=True)
+    try:
+        LST={}
+        for src in (ROTATION_BT_LIST,ROTATION_OOS_LIST):
+            for k,v in src.items(): LST[k]=(LST.get(k,"")+" "+v).strip()
+        etfs=list(LST); names=sorted({t for v in LST.values() for t in v.split()})
+        sec_of={}
+        for k,v in LST.items():
+            for t in v.split(): sec_of.setdefault(t,k)
+        data={t:_yf_download_retry(t,"10y","1d",timeout=20,attempts=2) for t in etfs+["SPY"]}
+        for t in names: data[t]=_yf_download_retry(t,"10y","1d",timeout=20,attempts=2)
+        breadth,rank,run=_rotation_ctx(data,etfs,names)
+        P(f"[fq] rotation lane trade frequency + trigger window · {len(names)} names (in-sample + out-of-sample) · 2018+ · sell before earnings")
+        rows={1:[],2:[],3:[]}
+        for t in names:
+            try:
+                df=data.get(t); etf=sec_of[t]
+                if df is None or len(df)<300: continue
+                E=_bt_earnings(t)
+                for w in (1,2,3):
+                    for mode in ("leader","laggard"):
+                        lg=[]
+                        rotation_strat_backtest(df,data[etf],data["SPY"],E,earn_mode="exit",log=lg,mode=mode,ctx={"breadth":breadth,"rank":rank[etf],"run":run[etf]},trigger_days=w)
+                        for fd,xd,f,legs,d in lg:
+                            sc=3*bool(d.get("ftfc"))+(1 if d.get("ud") is not None and d["ud"]<=1.4 else 0)+(1 if d.get("breadth") is not None and d["breadth"]<=0.6 else 0)+(1 if d.get("earn_bucket")=="post" else 0)
+                            rows[w].append({"t":t,"fd":fd,"mode":mode,"pnl":sum(legs),"wait":d.get("wait",1),"score":sc,"spy50":d.get("spy50"),
+                                            "gap":(f/d["entry"]-1) if d.get("entry") else 0})
+            except Exception as e:
+                P(f"[fq] {t} error {e!r}"[:150])
+        start=pd.Timestamp("2018-01-01"); weeks=max(1,(pd.Timestamp.now()-start).days/7)
+        def stat(R):
+            if not R: return "n 0"
+            v=[z["pnl"] for z in R]
+            return f"trades {len(v)} · win {100*np.mean([x>0 for x in v]):.1f}% · per trade {np.mean(v):+.0f} · {len(v)/weeks:.1f}/week"
+        def wk(R):
+            if not R: return "n/a"
+            c=pd.Series(1,index=pd.to_datetime([z["fd"] for z in R])).resample("W").sum()
+            allw=pd.date_range(start,pd.Timestamp.now(),freq="W"); c=c.reindex(allw,fill_value=0)
+            return f"median {c.median():.0f}/week · weeks with none {100*(c==0).mean():.0f}% · busiest week {int(c.max())}"
+        for w in (1,2,3):
+            R=rows[w]; L=[z for z in R if z["mode"]=="leader"]; G=[z for z in R if z["mode"]=="laggard"]; A=[z for z in L if z["score"]>=4]
+            ng=lambda X:[z for z in X if z["gap"]<=0.005]
+            P(f"[fq window {w}] leaders: {stat(L)} · {wk(L)}")
+            P(f"[fq window {w}] leaders A+ (score 4+): {stat(A)} · {wk(A)}")
+            P(f"[fq window {w}] laggards: {stat(G)} · {wk(G)}")
+            P(f"[fq window {w}] with the gap-skip rule (>0.5%): leaders {stat(ng(L))} · A+ {stat(ng(A))} · laggards {stat(ng(G))}")
+            if w>1:
+                for d_ in range(1,w+1):
+                    P(f"[fq window {w}] filled on session {d_} after the signal: leaders {stat([z for z in L if z['wait']==d_])} · laggards {stat([z for z in G if z['wait']==d_])}")
+            for nm_,fn in (("SPY above 50d",lambda z:z["spy50"] is True),("SPY below 50d",lambda z:z["spy50"] is False)):
+                P(f"[fq window {w} market] {nm_}: leaders {stat([z for z in L if fn(z)])} · A+ {stat([z for z in A if fn(z)])} · laggards {stat([z for z in G if fn(z)])}")
+        P(f"[fq] note: live scans ~350 stocks vs {len(names)} here, so live counts run roughly {350/max(1,len(names)):.1f}x these (before the option-liquidity and budget filters)")
+        P("[fq] done")
+    except Exception as e:
+        P(f"[fq error] {e!r}")
+    finally:
+        FQ_STATE["running"]=False
+
+
+@app.get("/api/backtest/freq/print")
+def api_backtest_freq_print():
+    if FQ_STATE["running"] or time.time()-FQ_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
+    FQ_STATE["last"]=time.time()
+    threading.Thread(target=print_rotation_freq,daemon=True,name="bt-fq").start()
     return jsonify({"ok":True,"queued":True})
 
 

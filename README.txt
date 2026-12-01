@@ -1,3 +1,6 @@
+v38.34
+- rotation_strat_backtest(trigger_days=N): buy-stop live N sessions, cancelled if the stop trades first (default 1 = unchanged). Trade-frequency + trigger-window study (workflow kind=freq, log [fq ...]).
+
 v38.33
 - Rotation backtest prints [bt gap] lines: results by how far the fill opened past the buy-stop trigger, and skip-if-gapped rules.
 
