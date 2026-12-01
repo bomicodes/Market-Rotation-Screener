@@ -774,3 +774,16 @@ def test_pe_cont_check_put_mirror():
     assert ok and "down" in why[0]
     assert not app.pe_cont_check(100,102,98.5,90,93,3e6,1e6,"P",98)[0]  # bounced to the prior low
     assert not app.pe_cont_check(100,102,96,90,90.5,3e6,1e6,"P",98)[0]  # pinned at the low
+
+
+def test_trigger_window_default_unchanged():
+    import app, numpy as np, pandas as pd
+    idx=pd.bdate_range("2023-01-02",periods=400)
+    rng=np.random.default_rng(3); c=100*np.exp(np.cumsum(rng.normal(0.0008,0.015,400)))
+    df=pd.DataFrame({"Open":c*0.999,"High":c*1.01,"Low":c*0.99,"Close":c,"Volume":1e6},index=idx)
+    sec=pd.DataFrame({"Close":100*np.exp(np.cumsum(rng.normal(0.0005,0.01,400)))},index=idx)
+    spy=pd.DataFrame({"Close":100*np.exp(np.cumsum(rng.normal(0.0003,0.008,400)))},index=idx)
+    a=app.rotation_strat_backtest(df,sec,spy,[],start="2023-01-01")
+    b=app.rotation_strat_backtest(df,sec,spy,[],start="2023-01-01",trigger_days=1)
+    w=app.rotation_strat_backtest(df,sec,spy,[],start="2023-01-01",trigger_days=3)
+    assert a==b and w["tn"]>=a["tn"]
