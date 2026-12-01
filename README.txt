@@ -1,3 +1,6 @@
+v38.33
+- Rotation backtest prints [bt gap] lines: results by how far the fill opened past the buy-stop trigger, and skip-if-gapped rules.
+
 v38.32
 - Tonight cleaned up: only the backtested lanes. Hidden: old idea cards and the Focus box (#v32Cards), the Focus/All filters, and the old strangle side panel. Track record box lists only rotation leaders/laggards and index pullback. Old lanes still log in the background.
 

@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.32"
+APP_VERSION = "38.33"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -7794,7 +7794,7 @@ def print_rotation_backtest(universe="in"):
                         rotation_strat_backtest(df,data[etf],data["SPY"],E,earn_mode="exit",log=lg,mode=mode,
                                                 ctx={"breadth":breadth,"rank":rank[etf],"run":run[etf]})
                         for fd,xd,f,legs,d in lg:
-                            trades.append({"t":t,"sig":d.get("sig"),"mode":mode,"pnl":sum(legs),"ftfc":d.get("ftfc"),"eb":d.get("earn_bucket"),"ud":d.get("ud"),
+                            trades.append({"t":t,"sig":d.get("sig"),"mode":mode,"pnl":sum(legs),"gap":(f/d["entry"]-1) if d.get("entry") else None,"ftfc":d.get("ftfc"),"eb":d.get("earn_bucket"),"ud":d.get("ud"),
                                            "spy50":d.get("spy50"),"spy200":d.get("spy200"),"breadth":d.get("breadth"),"rank":d.get("rank"),"run":d.get("run")})
                 except Exception as e:
                     P(f"[bt rot error] {t} {e!r}"[:200])
@@ -7805,6 +7805,12 @@ def print_rotation_backtest(universe="in"):
             P(f"[{tag}] {name}: trades {len(v)} · win {100*np.mean([x>0 for x in v]):.1f}% · per trade {np.mean(v):+.0f} · total {sum(v):+,.0f}")
         L=[z for z in trades if z["mode"]=="leader"]; G=[z for z in trades if z["mode"]=="laggard"]
         line("r6","LEADERS all",L); line("r6","LAGGARDS (redesign) all",G)
+        # v38.33: entry gap -- how far the fill sat above the trigger (an open past the buy-stop)
+        for grp,R_ in (("leaders",L),("laggards",G)):
+            for nm_,fn in (("filled at the trigger (no gap)",lambda z:z["gap"] is not None and z["gap"]<=0.0001),("gap 0-0.2%",lambda z:z["gap"] is not None and 0.0001<z["gap"]<=0.002),
+                           ("gap 0.2-0.5%",lambda z:z["gap"] is not None and 0.002<z["gap"]<=0.005),("gap 0.5-1%",lambda z:z["gap"] is not None and 0.005<z["gap"]<=0.01),("gap over 1%",lambda z:z["gap"] is not None and z["gap"]>0.01),
+                           ("skip rule: all but gap over 0.2%",lambda z:z["gap"] is not None and z["gap"]<=0.002),("skip rule: all but gap over 0.5%",lambda z:z["gap"] is not None and z["gap"]<=0.005)):
+                line("bt gap",grp+" "+nm_,[z for z in R_ if fn(z)])
         for nm_,fn in (("score 0-2",lambda z:z["score"]<=2),("score 3-4",lambda z:3<=z["score"]<=4),("score 5-6 (A+)",lambda z:z["score"]>=5),("score >=4",lambda z:z["score"]>=4)):
             line("r6 score","leaders "+nm_,[z for z in L if fn(z)])
         for nm_,fn in (("SPY above 50d",lambda z:z["spy50"] is True),("SPY below 50d",lambda z:z["spy50"] is False),
