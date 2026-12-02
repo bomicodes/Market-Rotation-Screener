@@ -1,3 +1,6 @@
+v38.35
+- Rotation lane: 2-session trigger window (cancel if the stop trades first) and a skip level (open >0.5% past the trigger). Cards and digest show 'Skip if it opens above $X'; yesterday's untriggered signals carry over as 'Day 2 of 2' (not logged twice). Logged rows: max_wait 2, cancel_on_stop, skip_above; the grader honors them. Cache rotstrat-v3835.
+
 v38.34
 - rotation_strat_backtest(trigger_days=N): buy-stop live N sessions, cancelled if the stop trades first (default 1 = unchanged). Trade-frequency + trigger-window study (workflow kind=freq, log [fq ...]).
 
