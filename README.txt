@@ -1,3 +1,6 @@
+v38.36
+- Pre-event IV run-up test on real OPRA prices (workflow kind=ivrun, log [ivr ...]): straddles/strangles bought 3/5/10 sessions before earnings or Costco monthly sales, sold at the close before the release.
+
 v38.35
 - Rotation lane: 2-session trigger window (cancel if the stop trades first) and a skip level (open >0.5% past the trigger). Cards and digest show 'Skip if it opens above $X'; yesterday's untriggered signals carry over as 'Day 2 of 2' (not logged twice). Logged rows: max_wait 2, cancel_on_stop, skip_above; the grader honors them. Cache rotstrat-v3835.
 
