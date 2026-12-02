@@ -787,3 +787,15 @@ def test_trigger_window_default_unchanged():
     b=app.rotation_strat_backtest(df,sec,spy,[],start="2023-01-01",trigger_days=1)
     w=app.rotation_strat_backtest(df,sec,spy,[],start="2023-01-01",trigger_days=3)
     assert a==b and w["tn"]>=a["tn"]
+
+
+def test_grader_skip_level_and_cancel_on_stop():
+    import app, pandas as pd
+    idx=pd.bdate_range("2026-01-05",periods=6)
+    base={"ticker":"X","trade_date":"2026-01-02","direction":"bullish","fill":"stop","entry":100.0,"stop":98.0,"target":104.0,"max_wait":2}
+    df=pd.DataFrame({"Open":[100.8,101,102,103,104,104],"High":[101.5,102,103,104,105,105],"Low":[100.2,100.5,101,102,103,103],"Close":[101,101.5,102.5,103.5,104.5,104]},index=idx)
+    out=app._evaluate_trigger_failed2u({**base,"skip_above":100.5},df,2,15)
+    assert out["status"]=="skipped"
+    df2=pd.DataFrame({"Open":[99,97.5,99,99,99,99],"High":[99.5,99.8,100.5,100,100,100],"Low":[98.5,97.0,98.5,98.5,98.5,98.5],"Close":[99,98,99,99,99,99]},index=idx)
+    out2=app._evaluate_trigger_failed2u({**base,"cancel_on_stop":True},df2,2,15)
+    assert out2["status"]=="expired"

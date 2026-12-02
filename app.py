@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.34"
+APP_VERSION = "38.35"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -5107,10 +5107,15 @@ def _evaluate_trigger_failed2u(row, df, max_wait=10, max_hold=15, intraday=None,
     after=df[df.index>d0]
     if not len(after): return {"status":"pending","sessions":0}
     fill_i=None; px=None; gap=False
+    cancel=bool(row.get("cancel_on_stop")); skip_above=row.get("skip_above")
     for i in range(min(max_wait,len(after))):
         b=after.iloc[i]
+        if bull and skip_above and float(b["Open"])>float(skip_above):
+            return {"status":"skipped","reason":"opened past the skip level","filled":None,"sessions":int(len(after))}
         if bull and float(b["High"])>=entry:
             fill_i=i; gap=float(b["Open"])>entry; px=float(b["Open"]) if gap else entry; break
+        if bull and cancel and float(b["Low"])<=stop:
+            return {"status":"expired","reason":"stop traded before the trigger","sessions":int(len(after))}
         if (not bull) and float(b["Low"])<=entry:
             fill_i=i; gap=float(b["Open"])<entry; px=float(b["Open"]) if gap else entry; break
     if fill_i is None:
@@ -7408,6 +7413,20 @@ def rotation_strat_payload(budget=250, top=8, weekly=True):
                 if r and r.get("ok"):
                     cands.append({"ticker":t,"parent":g,"sector":SECTORS.get(g),**r}); done=True; break
             if done: break
+        if not done:
+            # v38.35: day 2 of a 2-session trigger window (backtest: day-2 fills won ~70%). Yesterday's
+            # signal carries over if today neither reached its buy-stop nor traded through its stop.
+            try:
+                d1=df.iloc[:-1]; cut=d1.index[-1]; hT=float(df["High"].iloc[-1]); lT=float(df["Low"].iloc[-1])
+                for mode in ("leader","laggard"):
+                    for g in secs:
+                        sd=data.get(g)
+                        try: r=rotation_strat_signal(d1,sd[sd.index<=cut] if sd is not None else None,spy[spy.index<=cut] if spy is not None else None,weekly=weekly,mode=mode)
+                        except Exception: r=None
+                        if r and r.get("ok") and hT<r["entry"] and lT>r["stop"]:
+                            cands.append({"ticker":t,"parent":g,"sector":SECTORS.get(g),**r,"day2":True}); done=True; break
+                    if done: break
+            except Exception: pass
     # v38.10: catalyst/positioning ranking (backtests 11/28): FTFC, a fresh earnings report (signal 0-10
     # sessions after it), quiet volume before the signal (20d up/down volume <= 1.4), and later uncrowded calls.
     for z in cands:
@@ -7430,6 +7449,7 @@ def rotation_strat_payload(budget=250, top=8, weekly=True):
         t=z["ticker"]
         try: z["close"]=round(float(data[t]["Close"].astype(float).iloc[-1]),2)
         except Exception: pass
+        z["skip_above"]=round(float(z["entry"])*1.005,2)   # v38.35: skip if it opens >0.5% past the trigger
         try:
             liq=contract_liquidity_gate(t,"0-30",allow_leaps=False)
             if liq.get("liquidity") not in ("Liquid","Tradable"):
@@ -7525,9 +7545,10 @@ def _rotation_earnings_action(signal_date, next_earnings, max_hold=15):
 def rotation_strat_log_rows(payload, date, regime=None):
     rows=[]
     for z in (payload or {}).get("rows") or []:
+        if z.get("day2"): continue   # v38.35: logged on its signal night with a 2-session window
         p=z.get("entry_plan") or {}; zz=p.get("single") or {}
         rows.append({"ticker":z["ticker"],"trade_date":date,"lane":("rotation_laggard" if z.get("mode")=="laggard" else "rotation_strat"),"direction":"bullish","fill":"stop",
-                     "entry":z["entry"],"stop":z["stop"],"target":z["target"],"rr":2.0,"max_wait":1,"no_fail_exit":True,
+                     "entry":z["entry"],"stop":z["stop"],"target":z["target"],"rr":2.0,"max_wait":2,"cancel_on_stop":True,"skip_above":z.get("skip_above"),"no_fail_exit":True,
                      "regime":regime,"parent":z.get("parent"),"signal":z.get("signal"),"half_at":z.get("half_at"),"logged_by":"nightly",
                      "flow_bias":(z.get("flow") or {}).get("bias"),"flow_score":(z.get("flow") or {}).get("score"),
                      "days_to_earnings":z.get("days_to_earnings"),"earnings_in_hold":z.get("earnings_in_hold"),
@@ -7571,7 +7592,7 @@ def rotation_strat_lines(payload):
         rr=[z for z in rows if z.get("mode","leader")==mode]
         for k in range(0,len(rr),2):
             out.append(f"[digest {tag} {k//2+1}] "+" | ".join(
-                f"{z.get('tier','watch').upper()} {z['ticker']} ({z['parent']} {z.get('sector_vs_spy_20d'):+}% vs SPY, stock {z.get('rs_vs_sector_20d'):+}% vs sector) {z['signal']} · {_ftfc_label(z)} · {_room_label(z)} · buy-stop {z['entry']} stop {z['stop']} half {z['half_at']} tgt {z['target']} · {_dg_plan(z.get('entry_plan')).split(' · ')[-1]}"
+                f"{z.get('tier','watch').upper()} {z['ticker']} ({z['parent']} {z.get('sector_vs_spy_20d'):+}% vs SPY, stock {z.get('rs_vs_sector_20d'):+}% vs sector) {z['signal']}{' (DAY 2 of 2)' if z.get('day2') else ''} · {_ftfc_label(z)} · {_room_label(z)} · buy-stop {z['entry']} (skip if it opens above {z.get('skip_above')}) stop {z['stop']} half {z['half_at']} tgt {z['target']} · {_dg_plan(z.get('entry_plan')).split(' · ')[-1]}"
                 f" · flow: {(z.get('flow') or {}).get('read')} (score {(z.get('flow') or {}).get('score')}, {(z.get('flow') or {}).get('bias')})"
                 f" · earnings {z.get('next_earnings')} ({z.get('days_to_earnings')}d){(' · SELL BY '+str(z.get('sell_by'))+' close') if z.get('sell_by') else ''}"
                 f" · score {z.get('core_score')} ({', '.join(z.get('reasons') or []) or 'no extras'})"
@@ -7586,7 +7607,7 @@ def api_rotation_strat():
         try: budget=int(float(request.args.get("budget") or 250))
         except Exception: budget=250
         force=request.args.get("refresh")=="1"
-        payload,stale,err=cached_refresh_safe(f"rotstrat-v3830:{budget}",lambda:rotation_strat_payload(budget),force=force,ttl=6*3600)
+        payload,stale,err=cached_refresh_safe(f"rotstrat-v3835:{budget}",lambda:rotation_strat_payload(budget),force=force,ttl=6*3600)
         return jsonify({"ok":True,**payload,"stale":stale,"refresh_error":err})
     except Exception as e:return jsonify({"ok":False,"error":str(e)}),500
 
@@ -12736,7 +12757,7 @@ body.v32 [hidden]{display:none!important}.v32LogForm input{width:72px;min-height
   var badgeCss=tier==="A+"?"color:#3DD68C;background:#10261C":(lag?"color:#7AA7FF;background:#121C30":"color:#B7C2CF;background:#1A2330");
   var w=z.weekly_pick||{};
   var near=(z.close!=null&&z.entry)?(100*(z.entry-z.close)/z.close):null;
-  var status=z.sell_by?'Sell by '+esc(z.sell_by)+' · '+(z.event_ahead?esc(z.event_ahead.label):'earnings'):('Trigger set · 2U above '+usd(z.entry)+(near!=null?' · '+Math.abs(near).toFixed(1)+'% away':''));
+  var status=z.sell_by?'Sell by '+esc(z.sell_by)+' · '+(z.event_ahead?esc(z.event_ahead.label):'earnings'):((z.day2?'Day 2 of 2 · ':'Trigger set · ')+'2U above '+usd(z.entry)+(near!=null?' · '+Math.abs(near).toFixed(1)+'% away':''));
   var statusColor=z.sell_by?"#F2B84B":edge;
   var sum=(lag?'Laggard catching up to its sector':'Sector leader')+' · '+esc(z.parent)+' is '+(z.sector_vs_spy_20d>=0?'+':'')+esc(z.sector_vs_spy_20d)+'% vs SPY over 20 days, '+esc(z.ticker)+' is '+(z.rs_vs_sector_20d>=0?'+':'')+esc(z.rs_vs_sector_20d)+'% vs its sector.';
   var ladder=(typeof v32Ladder==="function")?v32Ladder("bullish",z.stop,z.entry,z.target,z.close):'';
@@ -12753,7 +12774,8 @@ body.v32 [hidden]{display:none!important}.v32LogForm input{width:72px;min-height
    var all=w.plan==="all";
    contract='<b class="v32Num">'+esc(w.expiration)+' $'+esc(w.strike)+'C (weekly)</b><span class="v32Num" style="color:'+(w.over_budget?'#FF8A78':'#8B97A6')+'">≈ '+usd(w.mid)+' ('+usd(w.cost,0)+')'+(w.over_budget?' · over budget':'')+'</span>';
    order='<div class="v352Order"><div class="v352Head">Plan (premium)</div>'+
-    '<div>Buy limit near the mid ≈ '+usd(w.mid)+' once the stock trades above '+usd(z.entry)+'</div>'+
+    '<div>Buy limit near the mid ≈ '+usd(w.mid)+' once the stock trades above '+usd(z.entry)+(z.day2?' (last day: tomorrow)':' (good for 2 sessions; cancel if it trades '+usd(z.stop)+' first)')+'</div>'+
+    (z.skip_above?'<div style="color:#F2B84B">Skip if it opens above '+usd(z.skip_above)+'</div>':'')+
     '<div class="v352Exits"><div>'+(all?'Sell <b>all</b>':'Sell <b>half</b>')+' at '+usd(w.base_hit_at)+' (+'+esc(w.base_hit_pct)+'% of your fill)</div>'+
     (all?'':'<div>Runner: stop at your fill price, hold to the day before expiration</div>')+
     '<div>Stock closes below '+usd(z.stop)+': exit</div></div>'+
