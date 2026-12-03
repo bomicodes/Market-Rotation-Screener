@@ -1,3 +1,6 @@
+v38.38
+- Ticker strangle study (workflow kind=tks, log [tks ...]): TSM/COST monthly sales-revenue + earnings; buy-before-sell-before, hold-through, buy-after; 25- and 10-delta; how often +100/+300/+500% was reachable.
+
 v38.37
 - Post-crush IV re-expansion test (workflow kind=pcrush, log [pcr ...]): buy at the earnings day-1 close (14-24 day expiry), hold 2/5/10 sessions; straddle / strangle / single leg; IV re-expansion and crush depth; Costco held into the next monthly sales release.
 
