@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.36"
+APP_VERSION = "38.37"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -4438,7 +4438,7 @@ def auth_required():
 def protect_app():
     # v29: the nightly trigger/status endpoints are public but self-limiting
     # (one run per market close, no data returned beyond run status).
-    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print", "/api/pe-cont/print", "/api/backtest/pestr/print", "/api/backtest/freq/print", "/api/backtest/ivrun/print") or request.path.startswith("/static/"):
+    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print", "/api/pe-cont/print", "/api/backtest/pestr/print", "/api/backtest/freq/print", "/api/backtest/ivrun/print", "/api/backtest/pcrush/print") or request.path.startswith("/static/"):
         return None
     if auth_required():
         if request.path.startswith("/api/"):
@@ -9986,6 +9986,188 @@ def api_backtest_ivrun_print():
     if IVR_STATE["running"] or time.time()-IVR_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
     IVR_STATE["last"]=time.time()
     threading.Thread(target=print_iv_runup,daemon=True,name="bt-ivr").start()
+    return jsonify({"ok":True,"queued":True})
+
+
+# ---------------------------------------------------------------------------
+# v38.37 POST-CRUSH IV RE-EXPANSION (real OPRA daily bars, 2024+)
+# User (12/2): buy after the earnings IV crush and ride IV back up over the next 1-2 weeks.
+# Day-1 reports with a volume spike; buy at the day-1 close on an expiry 14-24 days out.
+# Structures: ATM straddle, ~25-delta strangle, ~0.30-delta single leg in the day-1
+# direction. Hold 2 / 5 / 10 sessions (value at that close) + the best close inside 10.
+# IV re-expansion = ATM call IV at exit / at entry (same contract). Crush depth = ATM IV at
+# the day-1 close / at the pre-report close (same expiry). Costco: day 1 -> the close before
+# the next monthly sales release. Log only.
+PCR_STATE={"running":False,"last":0.0}
+
+
+def print_post_crush():
+    PCR_STATE["running"]=True
+    P=lambda x: print(x,flush=True)
+    HOLDS=(2,5,10)
+    try:
+        LST=dict(ROTATION_BT_LIST)
+        for k,v in ROTATION_OOS_LIST.items(): LST[k]=(LST.get(k,"")+" "+v).strip()
+        names=sorted({t for v in LST.values() for t in v.split()})
+        if "COST" not in names: names.append("COST")
+        P(f"[pcr] post-crush IV re-expansion · real OPRA · {len(names)} names · day-1 closes since 2024-03 · expiry 14-24 days out · hold 2/5/10 sessions")
+        end=(pd.Timestamp.now(tz="UTC")-pd.Timedelta(minutes=20)).isoformat().replace("+00:00","Z"); today=pd.Timestamp.now().normalize()
+        cost_sales=[pd.Timestamp(x[:10]) for x in _costco_rule_dates("2024-02-01")]
+        recs=[]; miss={"chain":0,"err":0}
+        def fetch(syms,start,stop_):
+            got={}
+            for j in range(0,len(syms),90):
+                ob=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v1beta1/options/bars",
+                    {"symbols":",".join(syms[j:j+90]),"timeframe":"1Day","start":start.strftime("%Y-%m-%dT00:00:00Z"),"end":stop_.strftime("%Y-%m-%dT00:00:00Z"),"limit":10000,"sort":"asc"},pages=5)
+                for s_,arr in (ob or {}).items(): got[s_]=arr
+                time.sleep(0.2)
+            return got
+        def px_on(arr,dstr):
+            b=next((b for b in arr or [] if str(b["t"])[:10]==dstr),None); return float(b["c"]) if b else None
+        for t in names:
+            try:
+                sb=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/{t}/bars",
+                    {"timeframe":"1Day","start":"2024-01-15T00:00:00Z","end":end,"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":10000,"sort":"asc"},pages=3)
+                if not sb: continue
+                dates=[pd.Timestamp(b["t"]).tz_convert("America/New_York").normalize().tz_localize(None) for b in sb]
+                cl=[float(b["c"]) for b in sb]; pos={d:k for k,d in enumerate(dates)}
+                df=_yf_download_retry(t,"5y","1d",timeout=20,attempts=2)
+                if df is None or len(df)<300: continue
+                df=df.dropna(subset=["Open","High","Low","Close","Volume"]); v=df["Volume"].astype(float).values
+                E=_bt_earnings(t)
+                try: E=sorted(set(E)|{pd.Timestamp(x).normalize() for x in (earnings_dates_cached(t) or [])})
+                except Exception: pass
+                for e in E:
+                    if e<pd.Timestamp("2024-03-01") or e>=today-pd.Timedelta(days=20): continue
+                    i0=event_session_index(df,e)
+                    if i0 is None or i0<30: continue
+                    i=confirm_day1_index(df,i0)
+                    bv=float(np.nanmean(v[max(0,i-21):i-1]))
+                    if bv<=0 or v[i]/bv<1.5: continue
+                    d1=pd.Timestamp(df.index[i]).normalize(); d0=pd.Timestamp(df.index[i-1]).normalize()
+                    if d1 not in pos or d0 not in pos: continue
+                    k1=pos[d1]
+                    if k1+max(HOLDS)>=len(dates): continue
+                    S1=cl[k1]; S0=cl[pos[d0]]; up=S1>=S0
+                    nxt_sale=None
+                    if t=="COST":
+                        ns=[s for s in cost_sales if s>d1+pd.Timedelta(days=3) and s in pos]
+                        nxt_sale=ns[0] if ns else None
+                    exd=None
+                    for k in range(14,25):
+                        dd=d1+pd.Timedelta(days=k)
+                        if dd.weekday()==4: exd=dd; break
+                    if nxt_sale is not None and exd is not None and exd<=nxt_sale:
+                        exd=nxt_sale+pd.Timedelta(days=(4-nxt_sale.weekday())%7+7)
+                    inc1,inc2=_strike_inc(S1); ks=set()
+                    for inc in (inc1,inc2):
+                        for m in np.arange(0.86,1.141,0.01):
+                            K=round(np.round(S1*m/inc)*inc,2); ks.add(("C",K)); ks.add(("P",K))
+                    stop_d=(nxt_sale if nxt_sale is not None and pos.get(nxt_sale,0)>k1+max(HOLDS) else dates[k1+max(HOLDS)])
+                    got=None
+                    for ex2 in (exd,exd-pd.Timedelta(days=1)):
+                        got=fetch(sorted({_occ(t,ex2,K,cp) for cp,K in ks}),d0-pd.Timedelta(days=1),stop_d+pd.Timedelta(days=1))
+                        if got: exd=ex2; break
+                    if not got: miss["chain"]+=1; continue
+                    parsed={}
+                    for s_,arr in got.items():
+                        p_=_occ_parse(s_)
+                        if p_: parsed[s_]=("C" if p_["type"]=="call" else "P",p_["strike"],arr)
+                    ds1=str(d1.date()); ds0=str(d0.date()); T1=max(1,(exd-d1).days)/365.0
+                    rows=[(s_,cp,K,px_on(arr,ds1)) for s_,(cp,K,arr) in parsed.items()]
+                    rows=[r for r in rows if r[3] and r[3]>0.03]
+                    if not rows: miss["chain"]+=1; continue
+                    byK={}
+                    for s_,cp,K,px in rows: byK.setdefault(K,{})[cp]=(s_,px)
+                    atmK=min([K for K,d_ in byK.items() if "C" in d_ and "P" in d_] or [None],key=lambda K:abs(K-S1) if K else 9e9)
+                    if atmK is None: miss["chain"]+=1; continue
+                    cs,cpx=byK[atmK]["C"]; ps,ppx=byK[atmK]["P"]
+                    iv1=_implied_vol(cpx,S1,atmK,T1)
+                    c0=px_on(parsed[cs][2],ds0); T0=max(1,(exd-d0).days)/365.0
+                    iv0=_implied_vol(c0,S0,atmK,T0) if c0 else None
+                    legs={"straddle":[(cs,cpx),(ps,ppx)]}
+                    pk=pe_pick_legs(S1,T1,rows)
+                    if pk: legs["strangle"]=[(pk[0][0],pk[0][3]),(pk[1][0],pk[1][3])]
+                    single=[]
+                    for s_,cp,K,px in rows:
+                        if cp!=("C" if up else "P"): continue
+                        iv=_iv_any(cp,px,S1,K,T1)
+                        if not iv: continue
+                        dl=_bs_delta_call(S1,K,T1,iv); dl=dl if cp=="C" else 1-dl
+                        single.append((abs(dl-.30),s_,px))
+                    if single:
+                        _,ss,spx=min(single); legs["single"]=[(ss,spx)]
+                    out={}
+                    for st,L in legs.items():
+                        ein=sum(px for _,px in L); res={}
+                        best=None
+                        for h in range(1,max(HOLDS)+1):
+                            dh=str(dates[k1+h].date()); val=0.0; ok=True
+                            for s_,px in L:
+                                x=px_on(parsed[s_][2],dh)
+                                if x is None: ok=False; break
+                                val+=x
+                            if not ok: continue
+                            pct=(val/ein-1)*100; best=pct if best is None else max(best,pct)
+                            if h in HOLDS: res[h]=pct
+                        if nxt_sale is not None and st in ("straddle","strangle"):
+                            ds=str(nxt_sale.date()); val=0.0; ok=True
+                            for s_,px in L:
+                                x=px_on(parsed[s_][2],ds)
+                                if x is None: ok=False; break
+                                val+=x
+                            if ok: res["to_sales"]=(val/ein-1)*100
+                        res["best"]=best
+                        out[st]=res
+                    ivx={}
+                    for h in HOLDS:
+                        dh=str(dates[k1+h].date()); xc=px_on(parsed[cs][2],dh)
+                        Th=max(1,(exd-dates[k1+h]).days)/365.0
+                        if xc and iv1:
+                            ivh=_implied_vol(xc,cl[k1+h],atmK,Th)
+                            if ivh: ivx[h]=ivh/iv1
+                    recs.append({"t":t,"d":d1,"up":up,"move":abs(S1/S0-1),"crush":(iv1/iv0) if iv0 and iv1 else None,"ivx":ivx,"out":out,"year":d1.year,"cost_sale":nxt_sale is not None})
+            except Exception as e:
+                miss["err"]+=1; P(f"[pcr] {t} error {e!r}"[:150])
+        P(f"[pcr] {len(recs)} day-1 reports priced · skipped no chain {miss['chain']}, errors {miss['err']}")
+        cr=[r["crush"] for r in recs if r["crush"]]
+        if cr: P(f"[pcr iv] crush (ATM IV day-1 close / pre-report close, same expiry): median {np.median(cr):.2f} · quartiles {np.percentile(cr,25):.2f}/{np.percentile(cr,75):.2f}")
+        for h in HOLDS:
+            x=[r["ivx"][h] for r in recs if h in r["ivx"]]
+            if x: P(f"[pcr iv] re-expansion after {h} sessions (ATM IV / day-1 IV, same contract): median {np.median(x):.2f} · rose on {100*np.mean([y>1.0 for y in x]):.0f}% · rose 10%+ on {100*np.mean([y>=1.1 for y in x]):.0f}%")
+        def summ(R,st,key):
+            p=[r["out"][st][key] for r in R if st in r["out"] and r["out"][st].get(key) is not None]
+            if len(p)<5: return f"n {len(p)}"
+            return f"n {len(p)} · win {100*np.mean([x>0 for x in p]):.0f}% · avg {np.mean(p):+.1f}% · median {np.median(p):+.1f}% · net {np.mean([_pe_net(x,.025) for x in p]):+.1f}%"
+        for st in ("straddle","strangle","single"):
+            for key in (2,5,10,"best"):
+                P(f"[pcr all] {st} · {('best close within 10' if key=='best' else 'hold '+str(key))}: {summ(recs,st,key)}")
+        def sl(name,f):
+            g={}
+            for r in recs:
+                k=f(r)
+                if k is not None: g.setdefault(k,[]).append(r)
+            for k in sorted(g,key=str):
+                P(f"[pcr slice] {name}={k} · straddle hold 5 {summ(g[k],'straddle',5)} · hold 10 {summ(g[k],'straddle',10).split(' · ',1)[-1]} · single hold 5 {summ(g[k],'single',5).split(' · ',1)[-1]}")
+        sl("crush depth",lambda r:None if not r["crush"] else ("a <0.5 deep" if r["crush"]<.5 else ("b 0.5-0.7" if r["crush"]<.7 else "c 0.7+ shallow")))
+        sl("day-1 move",lambda r:"a <3%" if r["move"]<.03 else ("b 3-7%" if r["move"]<.07 else "c 7%+"))
+        sl("direction",lambda r:"up" if r["up"] else "down")
+        sl("IV rose by day 5",lambda r:None if 5 not in r["ivx"] else ("yes" if r["ivx"][5]>1.0 else "no"))
+        sl("year",lambda r:r["year"])
+        Rc=[r for r in recs if r["t"]=="COST"]
+        P(f"[pcr COST] day 1 -> close before the next monthly sales release: straddle {summ(Rc,'straddle','to_sales')} · strangle {summ(Rc,'strangle','to_sales')} · straddle hold 10 {summ(Rc,'straddle',10)}")
+        P("[pcr] done")
+    except Exception as e:
+        P(f"[pcr error] {e!r}")
+    finally:
+        PCR_STATE["running"]=False
+
+
+@app.get("/api/backtest/pcrush/print")
+def api_backtest_pcrush_print():
+    if PCR_STATE["running"] or time.time()-PCR_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
+    PCR_STATE["last"]=time.time()
+    threading.Thread(target=print_post_crush,daemon=True,name="bt-pcr").start()
     return jsonify({"ok":True,"queued":True})
 
 
