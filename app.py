@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.37"
+APP_VERSION = "38.38"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -4438,7 +4438,7 @@ def auth_required():
 def protect_app():
     # v29: the nightly trigger/status endpoints are public but self-limiting
     # (one run per market close, no data returned beyond run status).
-    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print", "/api/pe-cont/print", "/api/backtest/pestr/print", "/api/backtest/freq/print", "/api/backtest/ivrun/print", "/api/backtest/pcrush/print") or request.path.startswith("/static/"):
+    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print", "/api/pe-cont/print", "/api/backtest/pestr/print", "/api/backtest/freq/print", "/api/backtest/ivrun/print", "/api/backtest/pcrush/print", "/api/backtest/tks/print") or request.path.startswith("/static/"):
         return None
     if auth_required():
         if request.path.startswith("/api/"):
@@ -10168,6 +10168,238 @@ def api_backtest_pcrush_print():
     if PCR_STATE["running"] or time.time()-PCR_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
     PCR_STATE["last"]=time.time()
     threading.Thread(target=print_post_crush,daemon=True,name="bt-pcr").start()
+    return jsonify({"ok":True,"queued":True})
+
+
+# ---------------------------------------------------------------------------
+# v38.38 TICKER STRANGLE STUDY (real OPRA daily bars, 2024+)
+# User (12/2): has made 500% on strangles in names like TSM and COST -- both publish MONTHLY
+# sales/revenue. Events: monthly releases (COST: Wednesday after the first Sunday, after the
+# close; TSM: the 10th, or the business day before if it falls on a weekend -- released
+# overnight, so the reaction is that session) + quarterly earnings. For each event, ~25-delta
+# and ~10-delta strangles: (A) buy 5 sessions before, sell at the close before the release;
+# (B) buy 1 session before, hold through, sell at the best close within 5 sessions after
+# (hindsight) and at the 2nd close after; (C) buy at the reaction-day close, best close within
+# 10. Shows how often +100/+300/+500% was reachable. Log only.
+TKS_STATE={"running":False,"last":0.0}
+
+
+def _pick_strangle_delta(S, T, rows, target):
+    best_c=best_p=None
+    for sym,cp,K,px in rows:
+        if not px or px<=0.02: continue
+        iv=_iv_any(cp,px,S,K,T)
+        if not iv: continue
+        dl=_bs_delta_call(S,K,T,iv)
+        if cp=="C" and K>S:
+            dist=abs(dl-target)
+            if best_c is None or dist<best_c[0]: best_c=(dist,(sym,K,px))
+        if cp=="P" and K<S:
+            dist=abs((1-dl)-target)
+            if best_p is None or dist<best_p[0]: best_p=(dist,(sym,K,px))
+    if not best_c or not best_p or best_c[0]>.1 or best_p[0]>.1: return None
+    return best_c[1],best_p[1]
+
+
+def print_ticker_strangles(tickers=("TSM","COST")):
+    TKS_STATE["running"]=True
+    P=lambda x: print(x,flush=True)
+    try:
+        end=(pd.Timestamp.now(tz="UTC")-pd.Timedelta(minutes=20)).isoformat().replace("+00:00","Z"); today=pd.Timestamp.now().normalize()
+        P(f"[tks] ticker strangle study · {', '.join(tickers)} · monthly sales/revenue + earnings · real OPRA since 2024-03")
+        def fetch(syms,start,stop_):
+            got={}
+            for j in range(0,len(syms),90):
+                ob=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v1beta1/options/bars",
+                    {"symbols":",".join(syms[j:j+90]),"timeframe":"1Day","start":start.strftime("%Y-%m-%dT00:00:00Z"),"end":stop_.strftime("%Y-%m-%dT00:00:00Z"),"limit":10000,"sort":"asc"},pages=5)
+                for s_,arr in (ob or {}).items(): got[s_]=arr
+                time.sleep(0.2)
+            return got
+        def px_on(arr,dstr):
+            b=next((b for b in arr or [] if str(b["t"])[:10]==dstr),None); return float(b["c"]) if b else None
+        allrec=[]; drec=[]
+        if tickers==("ALL",):
+            LST=dict(ROTATION_BT_LIST)
+            for k,v in ROTATION_OOS_LIST.items(): LST[k]=(LST.get(k,"")+" "+v).strip()
+            tickers=tuple(sorted({x for v in LST.values() for x in v.split()}|{"TSM","COST"}))
+            only_d=True
+        else: only_d=False
+        for t in tickers:
+            sb=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/{t}/bars",
+                {"timeframe":"1Day","start":"2024-01-15T00:00:00Z","end":end,"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":10000,"sort":"asc"},pages=3)
+            dates=[pd.Timestamp(b["t"]).tz_convert("America/New_York").normalize().tz_localize(None) for b in sb or []]
+            cl=[float(b["c"]) for b in sb or []]; pos={d:k for k,d in enumerate(dates)}
+            ev=[]   # (kind, last pre-release session index, reaction session index)
+            if t=="COST":
+                for x in _costco_rule_dates("2024-02-01"):
+                    d=pd.Timestamp(x[:10])
+                    if d in pos and pos[d]+1<len(dates): ev.append(("monthly sales",pos[d],pos[d]+1))
+            if t=="TSM":
+                m=pd.Timestamp("2024-03-01")
+                while m<today-pd.Timedelta(days=12):
+                    d=m+pd.Timedelta(days=9)
+                    while d.weekday()>4: d-=pd.Timedelta(days=1)
+                    k=next((pos[x] for x in dates if x>=d),None)
+                    if k is not None and k>=1: ev.append(("monthly revenue",k-1,k))
+                    m=m+pd.DateOffset(months=1)
+            try:
+                df=_yf_download_retry(t,"5y","1d",timeout=20,attempts=2)
+                df=df.dropna(subset=["Open","High","Low","Close","Volume"])
+                E=_bt_earnings(t)
+                try: E=sorted(set(E)|{pd.Timestamp(x).normalize() for x in (earnings_dates_cached(t) or [])})
+                except Exception: pass
+                for e in E:
+                    if e<pd.Timestamp("2024-03-01") or e>=today-pd.Timedelta(days=16): continue
+                    i0=event_session_index(df,e)
+                    if i0 is None: continue
+                    i=confirm_day1_index(df,i0); d1=pd.Timestamp(df.index[i]).normalize()
+                    if d1 in pos and pos[d1]>=1: ev.append(("earnings",pos[d1]-1,pos[d1]))
+            except Exception: pass
+            # v38.38 plan D (user's rule, 12/2): day-1 close after earnings, call strike >= close + 2x ATR(14),
+            # put strike <= close - 2x ATR, weekly expiry (the reaction week's Friday if >=3 days away, else the next).
+            hi_=[float(b["h"]) for b in sb or []]; lo_=[float(b["l"]) for b in sb or []]
+            for kind,kx,kr in ev:
+                if kind!="earnings" or kr<15 or kr+6>=len(dates): continue
+                try:
+                    trs=[max(hi_[j]-lo_[j],abs(hi_[j]-cl[j-1]),abs(lo_[j]-cl[j-1])) for j in range(kr-13,kr+1)]
+                    atr=float(np.mean(trs)); S=cl[kr]; rd=dates[kr]
+                    fr=rd+pd.Timedelta(days=(4-rd.weekday())%7)
+                    if (fr-rd).days<3: fr=fr+pd.Timedelta(days=7)
+                    inc1,inc2=_strike_inc(S); kc=set(); kp=set()
+                    for inc in (inc1,inc2):
+                        kc.add(round(np.ceil((S+2*atr)/inc)*inc,2)); kp.add(round(np.floor((S-2*atr)/inc)*inc,2))
+                    got=None
+                    for exd in (fr,fr-pd.Timedelta(days=1)):
+                        syms=[_occ(t,exd,K,"C") for K in kc]+[_occ(t,exd,K,"P") for K in kp]
+                        got=fetch(sorted(set(syms)),rd-pd.Timedelta(days=1),exd+pd.Timedelta(days=1))
+                        if got: break
+                    if not got: continue
+                    ds=str(rd.date()); exb=str((exd-pd.Timedelta(days=1)).date())
+                    def leg(cp,Ks):
+                        for K in sorted(Ks,key=lambda K:(K if cp=="C" else -K)):
+                            s_=_occ(t,exd,K,cp); px=px_on(got.get(s_),ds)
+                            if px and px>0.02: return s_,K,px
+                        return None
+                    c_=leg("C",kc); p_=leg("P",kp)
+                    if not c_ or not p_: continue
+                    ein=c_[2]+p_[2]
+                    def leg_path(s_):
+                        return [b for b in (got.get(s_) or []) if str(b["t"])[:10]>ds]
+                    res={}
+                    for tp in (1.0,2.0):
+                        tot=0.0
+                        for s_,K,px in (c_,p_):
+                            out=None; last=px
+                            for b in leg_path(s_):
+                                last=float(b["c"])
+                                if float(b["h"])>=px*(1+tp): out=px*(1+tp); break
+                                if str(b["t"])[:10]>=exb: out=last; break
+                            tot+=(out if out is not None else last)
+                        res[f"tp{int(tp*100)}"]=(tot/ein-1)*100
+                    best=None; bestleg=0.0
+                    for s_,K,px in (c_,p_):
+                        for b in leg_path(s_): bestleg=max(bestleg,(float(b["h"])/px-1)*100)
+                    vals=[]
+                    for k in range(kr+1,min(kr+6,len(dates))):
+                        dd=str(dates[k].date()); vc=px_on(got.get(c_[0]),dd); vp=px_on(got.get(p_[0]),dd)
+                        if vc is not None and vp is not None: vals.append(vc+vp)
+                    best=(max(vals)/ein-1)*100 if vals else None
+                    drec.append({"t":t,"date":ds,"cost":round(ein*100),"atr_pct":100*atr/S,"tp100":res["tp100"],"tp200":res["tp200"],"best":best,"bestleg":bestleg,"year":rd.year})
+                except Exception: continue
+            if only_d: continue
+            for kind,kx,kr in ev:
+                if kx-5<0 or kr+10>=len(dates): continue
+                xd=dates[kx]; rd=dates[kr]
+                fr=rd+pd.Timedelta(days=(4-rd.weekday())%7)
+                for exp_lab,exd0 in (("event week",fr),("week after",fr+pd.Timedelta(days=7))):
+                    S5=cl[kx-5]; inc1,inc2=_strike_inc(S5); ks=set()
+                    for inc in (inc1,inc2):
+                        for m_ in np.arange(0.84,1.161,0.01):
+                            K=round(np.round(S5*m_/inc)*inc,2); ks.add(("C",K)); ks.add(("P",K))
+                    got=None
+                    for exd in (exd0,exd0-pd.Timedelta(days=1)):
+                        got=fetch(sorted({_occ(t,exd,K,cp) for cp,K in ks}),dates[kx-5]-pd.Timedelta(days=1),dates[min(len(dates)-1,kr+10)]+pd.Timedelta(days=1))
+                        if got: break
+                    if not got: continue
+                    parsed={}
+                    for s_,arr in got.items():
+                        p_=_occ_parse(s_)
+                        if p_: parsed[s_]=("C" if p_["type"]=="call" else "P",p_["strike"],arr)
+                    def val(L,k):
+                        ds=str(dates[k].date()); v=0.0
+                        for s_ in L:
+                            x=px_on(parsed[s_][2],ds)
+                            if x is None: return None
+                            v+=x
+                        return v
+                    for dl in (.25,.10):
+                        for plan,ek in (("A buy 5 before, sell before release",kx-5),("B buy 1 before, hold through",kx-1 if kx-1>=0 else kx),("C buy at reaction close",kr)):
+                            es=str(dates[ek].date()); Te=max(1,(exd-dates[ek]).days)/365.0
+                            rows=[(s_,cp,K,px_on(arr,es)) for s_,(cp,K,arr) in parsed.items()]
+                            pk=_pick_strangle_delta(cl[ek],Te,rows,dl)
+                            if not pk: continue
+                            L=[pk[0][0],pk[1][0]]; ein=pk[0][2]+pk[1][2]
+                            if plan.startswith("A"): ks_=[kx]; window=[kx]
+                            elif plan.startswith("B"): ks_=[kr+1]; window=list(range(kr,min(kr+6,len(dates))))
+                            else: ks_=[kr+2]; window=list(range(kr+1,min(kr+11,len(dates))))
+                            fixed=val(L,ks_[0]) if ks_[0]<len(dates) else None
+                            vals=[v for v in (val(L,k) for k in window) if v is not None]
+                            if not vals: continue
+                            best=(max(vals)/ein-1)*100; fx=(fixed/ein-1)*100 if fixed is not None else None
+                            allrec.append({"t":t,"kind":kind,"exp":exp_lab,"dl":dl,"plan":plan,"best":best,"fixed":fx,"cost":round(ein*100),"date":str(rd.date())})
+        def summ(R):
+            b=[r["best"] for r in R]; f=[r["fixed"] for r in R if r["fixed"] is not None]
+            if len(b)<3: return f"n {len(b)}"
+            return (f"n {len(b)} · fixed exit: win {100*np.mean([x>0 for x in f]):.0f}% avg {np.mean(f):+.0f}% median {np.median(f):+.0f}% · "
+                    f"best close: win {100*np.mean([x>0 for x in b]):.0f}% avg {np.mean(b):+.0f}% · reached +100% {100*np.mean([x>=100 for x in b]):.0f}% · +300% {100*np.mean([x>=300 for x in b]):.0f}% · +500% {100*np.mean([x>=500 for x in b]):.0f}% · max {max(b):+.0f}% · median cost ${np.median([r['cost'] for r in R]):.0f}")
+        for t in tickers:
+            for kind in sorted({r["kind"] for r in allrec if r["t"]==t}):
+                for plan in ("A buy 5 before, sell before release","B buy 1 before, hold through","C buy at reaction close"):
+                    for exp_lab in ("event week","week after"):
+                        for dl in (.25,.10):
+                            R=[r for r in allrec if r["t"]==t and r["kind"]==kind and r["plan"]==plan and r["exp"]==exp_lab and r["dl"]==dl]
+                            if R: P(f"[tks {t} {kind}] {plan} · {exp_lab} · {int(dl*100)}-delta: {summ(R)}")
+            top=sorted([r for r in allrec if r["t"]==t],key=lambda r:-r["best"])[:8]
+            if top: P(f"[tks {t} top] "+" | ".join(f"{r['date']} {r['kind']} {r['plan'][:1]} {r['exp']} {int(r['dl']*100)}d best {r['best']:+.0f}%" for r in top))
+        def dsum(R):
+            if len(R)<3: return f"n {len(R)}"
+            f=lambda k:[r[k] for r in R if r.get(k) is not None]
+            out=f"n {len(R)} · median cost ${np.median([r['cost'] for r in R]):.0f}"
+            for k,lab in (("tp100","each leg sold at +100% else held to the day before expiry"),("tp200","each leg at +200%")):
+                v=f(k); out+=f" · {lab}: win {100*np.mean([x>0 for x in v]):.0f}% avg {np.mean(v):+.0f}% median {np.median(v):+.0f}% net {np.mean([_pe_net(x,.05) for x in v]):+.0f}%"
+            b=f("best"); bl=f("bestleg")
+            out+=f" · best combined close (hindsight, 5 sessions): win {100*np.mean([x>0 for x in b]):.0f}% avg {np.mean(b):+.0f}%"
+            out+=f" · best single leg intraday: reached +100% {100*np.mean([x>=100 for x in bl]):.0f}% · +300% {100*np.mean([x>=300 for x in bl]):.0f}% · +500% {100*np.mean([x>=500 for x in bl]):.0f}% · max {max(bl):+.0f}%"
+            return out
+        if drec:
+            for t in sorted({r["t"] for r in drec}) if not only_d else []:
+                P(f"[tks rule {t}] day-1 close, strikes ±2x ATR, weekly: {dsum([r for r in drec if r['t']==t])}")
+            P(f"[tks rule ALL] day-1 close, strikes ±2x ATR, weekly: {dsum(drec)}")
+            for y in sorted({r['year'] for r in drec}): P(f"[tks rule year {y}] {dsum([r for r in drec if r['year']==y])}")
+            for nm_,fn in (("ATR <2% of price",lambda r:r["atr_pct"]<2),("ATR 2-3.5%",lambda r:2<=r["atr_pct"]<3.5),("ATR 3.5%+",lambda r:r["atr_pct"]>=3.5)):
+                P(f"[tks rule slice] {nm_}: {dsum([r for r in drec if fn(r)])}")
+            if only_d:
+                top=sorted(drec,key=lambda r:-(r['bestleg'] or 0))[:12]
+                P("[tks rule top legs] "+" | ".join(f"{r['t']} {r['date']} +{r['bestleg']:.0f}%" for r in top))
+                per={}
+                for r in drec: per.setdefault(r["t"],[]).append(r)
+                rank=sorted(((t_,np.mean([z['tp100'] for z in v]),len(v)) for t_,v in per.items() if len(v)>=5),key=lambda x:-x[1])
+                P("[tks rule by ticker, +100% rule avg] "+" | ".join(f"{t_} {m:+.0f}% (n{n})" for t_,m,n in rank[:25]))
+                P("[tks rule by ticker, worst] "+" | ".join(f"{t_} {m:+.0f}% (n{n})" for t_,m,n in rank[-10:]))
+        P("[tks] note: 'fixed exit' = A: the close before the release; B: the close of the day after the reaction; C: the 2nd close after the reaction. 'best close' is hindsight within the window (B: reaction day + 5; C: 10 sessions).")
+        P("[tks] done")
+    except Exception as e:
+        P(f"[tks error] {e!r}")
+    finally:
+        TKS_STATE["running"]=False
+
+
+@app.get("/api/backtest/tks/print")
+def api_backtest_tks_print():
+    if TKS_STATE["running"] or time.time()-TKS_STATE["last"]<300: return jsonify({"ok":True,"queued":False})
+    TKS_STATE["last"]=time.time()
+    tk=tuple(x.strip().upper() for x in (request.args.get("tickers") or "TSM,COST").split(",") if x.strip())[:6]
+    threading.Thread(target=print_ticker_strangles,args=(tk,),daemon=True,name="bt-tks").start()
     return jsonify({"ok":True,"queued":True})
 
 
