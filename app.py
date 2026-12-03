@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.38"
+APP_VERSION = "38.39"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -10286,7 +10286,7 @@ def print_ticker_strangles(tickers=("TSM","COST")):
                     def leg_path(s_):
                         return [b for b in (got.get(s_) or []) if str(b["t"])[:10]>ds]
                     res={}
-                    for tp in (1.0,2.0):
+                    for tp in (1.0,2.0,3.0,5.0):
                         tot=0.0
                         for s_,K,px in (c_,p_):
                             out=None; last=px
@@ -10304,7 +10304,7 @@ def print_ticker_strangles(tickers=("TSM","COST")):
                         dd=str(dates[k].date()); vc=px_on(got.get(c_[0]),dd); vp=px_on(got.get(p_[0]),dd)
                         if vc is not None and vp is not None: vals.append(vc+vp)
                     best=(max(vals)/ein-1)*100 if vals else None
-                    drec.append({"t":t,"date":ds,"cost":round(ein*100),"atr_pct":100*atr/S,"tp100":res["tp100"],"tp200":res["tp200"],"best":best,"bestleg":bestleg,"year":rd.year})
+                    drec.append({"t":t,"date":ds,"cost":round(ein*100),"atr_pct":100*atr/S,"tp100":res["tp100"],"tp200":res["tp200"],"tp300":res["tp300"],"tp500":res["tp500"],"best":best,"bestleg":bestleg,"year":rd.year})
                 except Exception: continue
             if only_d: continue
             for kind,kx,kr in ev:
@@ -10365,7 +10365,7 @@ def print_ticker_strangles(tickers=("TSM","COST")):
             if len(R)<3: return f"n {len(R)}"
             f=lambda k:[r[k] for r in R if r.get(k) is not None]
             out=f"n {len(R)} · median cost ${np.median([r['cost'] for r in R]):.0f}"
-            for k,lab in (("tp100","each leg sold at +100% else held to the day before expiry"),("tp200","each leg at +200%")):
+            for k,lab in (("tp100","each leg sold at +100% else held to the day before expiry"),("tp200","each leg at +200%"),("tp300","each leg at +300%"),("tp500","each leg at +500%")):
                 v=f(k); out+=f" · {lab}: win {100*np.mean([x>0 for x in v]):.0f}% avg {np.mean(v):+.0f}% median {np.median(v):+.0f}% net {np.mean([_pe_net(x,.05) for x in v]):+.0f}%"
             b=f("best"); bl=f("bestleg")
             out+=f" · best combined close (hindsight, 5 sessions): win {100*np.mean([x>0 for x in b]):.0f}% avg {np.mean(b):+.0f}%"
