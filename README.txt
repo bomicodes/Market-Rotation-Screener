@@ -1,3 +1,6 @@
+v38.37
+- Post-crush IV re-expansion test (workflow kind=pcrush, log [pcr ...]): buy at the earnings day-1 close (14-24 day expiry), hold 2/5/10 sessions; straddle / strangle / single leg; IV re-expansion and crush depth; Costco held into the next monthly sales release.
+
 v38.36
 - Pre-event IV run-up test on real OPRA prices (workflow kind=ivrun, log [ivr ...]): straddles/strangles bought 3/5/10 sessions before earnings or Costco monthly sales, sold at the close before the release.
 
