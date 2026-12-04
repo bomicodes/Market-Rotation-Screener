@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.39"
+APP_VERSION = "38.40"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -9534,16 +9534,29 @@ def pe_cont_scan(force=False):
         active=_active_alpaca_us_equity_symbols()
         syms=[s for s in recent if (active is None or s in active) and str((recent[s] or {}).get("date",""))[:10]>=str((today-pd.Timedelta(days=5)).date())]
         syms.sort(key=lambda s:_mcap_value((recent.get(s) or {}).get("market_cap")),reverse=True); syms=syms[:80]
+        # v38.40: class shares (BF-B) broke the batch request on 12/3; Alpaca uses a dot (BF.B).
+        amap={s:s.replace("-",".").replace("/",".") for s in syms}
         end=(pd.Timestamp.now(tz="UTC")-pd.Timedelta(minutes=16)).isoformat().replace("+00:00","Z")
         daily={}; intra={}; vols={}
+        back={v_:k_ for k_,v_ in amap.items()}
+        def _batch(grp_syms,params,pages):
+            # one bad symbol must not sink the whole scan: on an error, retry one symbol at a time
+            try: return _alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/bars",{**params,"symbols":",".join(grp_syms)},pages=pages) or {}
+            except Exception:
+                out_={}
+                for s1 in grp_syms:
+                    try: out_.update(_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/bars",{**params,"symbols":s1},pages=pages) or {})
+                    except Exception: pass
+                return out_
         for j in range(0,len(syms),50):
-            grp=",".join(syms[j:j+50])
-            d=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/bars",{"symbols":grp,"timeframe":"1Day","start":(today-pd.Timedelta(days=45)).strftime("%Y-%m-%dT00:00:00Z"),
-                "end":today.strftime("%Y-%m-%dT00:00:00Z"),"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":10000},pages=6)
-            for s_,arr in (d or {}).items(): daily[s_]=arr
-            m=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/bars",{"symbols":grp,"timeframe":"30Min","start":today.strftime("%Y-%m-%dT00:00:00Z"),
-                "end":end,"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":10000},pages=4)
+            grp=[amap[s] for s in syms[j:j+50]]
+            d=_batch(grp,{"timeframe":"1Day","start":(today-pd.Timedelta(days=45)).strftime("%Y-%m-%dT00:00:00Z"),
+                "end":today.strftime("%Y-%m-%dT00:00:00Z"),"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":10000},6)
+            for s_,arr in (d or {}).items(): daily[back.get(s_,s_)]=arr
+            m=_batch(grp,{"timeframe":"30Min","start":today.strftime("%Y-%m-%dT00:00:00Z"),
+                "end":end,"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":10000},4)
             for s_,arr in (m or {}).items():
+                s_=back.get(s_,s_)
                 intra[s_]=_rth(arr)
                 vols[s_]=0.0
                 for b in arr or []:
