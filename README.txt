@@ -1,3 +1,6 @@
+v38.40
+- Fix: the 2:00 pm post-earnings scan crashed on 12/3 on a class-share ticker (BF-B). Symbols are mapped to Alpaca's dot form and a failing batch retries one symbol at a time.
+
 v38.38
 - Ticker strangle study (workflow kind=tks, log [tks ...]): TSM/COST monthly sales-revenue + earnings; buy-before-sell-before, hold-through, buy-after; 25- and 10-delta; how often +100/+300/+500% was reachable.
 
