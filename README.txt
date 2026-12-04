@@ -1,3 +1,6 @@
+v38.41
+- Post-earnings scan adds watch-only BOUNCE cards: day 1 dropped >=3% below the pre-report close, recovered into the top 40% of the day's range, volume >=1.2x by 3 pm; ~0.30-delta weekly call shown, no buy plan; logged as kind=bounce and graded nightly with its own record (page header, digest).
+
 v38.40
 - Fix: the 2:00 pm post-earnings scan crashed on 12/3 on a class-share ticker (BF-B). Symbols are mapped to Alpaca's dot form and a failing batch retries one symbol at a time.
 

@@ -799,3 +799,18 @@ def test_grader_skip_level_and_cancel_on_stop():
     df2=pd.DataFrame({"Open":[99,97.5,99,99,99,99],"High":[99.5,99.8,100.5,100,100,100],"Low":[98.5,97.0,98.5,98.5,98.5,98.5],"Close":[99,98,99,99,99,99]},index=idx)
     out2=app._evaluate_trigger_failed2u({**base,"cancel_on_stop":True},df2,2,15)
     assert out2["status"]=="expired"
+
+
+def test_pe_bounce_check():
+    import app
+    ok,why=app.pe_bounce_check(195,186,168,183,3e6,1e6)
+    assert ok and len(why)==4
+    assert not app.pe_bounce_check(195,186,168,172,3e6,1e6)[0]   # still near the low
+    assert not app.pe_bounce_check(195,197,192,196,3e6,1e6)[0]   # never dropped 3%
+    assert not app.pe_bounce_check(195,186,168,183,1e6,1e6)[0]   # no volume spike
+
+
+def test_pe_cont_record_has_bounce():
+    import app
+    r=app.pe_cont_record()
+    assert "bounce_watch" in r and "puts_watch" in r
