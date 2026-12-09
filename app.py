@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.42"
+APP_VERSION = "38.43"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -4438,7 +4438,7 @@ def auth_required():
 def protect_app():
     # v29: the nightly trigger/status endpoints are public but self-limiting
     # (one run per market close, no data returned beyond run status).
-    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print", "/api/pe-cont/print", "/api/backtest/pestr/print", "/api/backtest/freq/print", "/api/backtest/ivrun/print", "/api/backtest/pcrush/print", "/api/backtest/tks/print") or request.path.startswith("/static/"):
+    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print", "/api/pe-cont/print", "/api/backtest/pestr/print", "/api/backtest/freq/print", "/api/backtest/ivrun/print", "/api/backtest/pcrush/print", "/api/backtest/tks/print", "/api/backtest/tf/print") or request.path.startswith("/static/"):
         return None
     if auth_required():
         if request.path.startswith("/api/"):
@@ -10013,6 +10013,178 @@ def print_rotation_freq():
         P(f"[fq error] {e!r}")
     finally:
         FQ_STATE["running"]=False
+
+
+# ---------------------------------------------------------------------------
+# v38.43 TRIGGER TIMEFRAME TEST (user 12/8: "what if you use 4 or 6 hour triggers")
+# Same daily filter (sector rotating in; leader or laggard; above the 50-day; weekly green
+# for leaders), but the STRAT signal and buy-stop come from 4h or 2h candles (session-
+# aligned: 9:30-13:30 / 13:30-16:00 ET; 2h at 9:30/11:30/13:30/15:30). Daily is the control.
+# 6h is ~the daily candle for stocks (6.5h session), so it isn't run. Every variant fills and
+# exits on the same 30-min path: buy-stop good for 2 sessions, skip if a bar opens >0.5% past
+# the trigger, cancelled if the stop trades first (same-bar touch = cancelled), half at +0.5R
+# then break-even, rest at 2R, 15-session time stop, out at the close before an earnings report.
+# Intraday signals use the PRIOR completed day's filter (no look-ahead). Log only: [tf ...].
+# ---------------------------------------------------------------------------
+TF_STATE={"running":False,"last":0.0}
+
+
+def _tf_bucket_bars(b, tf):
+    """Pure. b: RTH 30-min bars (DataFrame, ET-naive index, cols o,h,l,c,v). Returns session-aligned tf
+    candles (1D / 4h = 9:30-13:30, 13:30-16:00 / 2h = 9:30, 11:30, 13:30, 15:30) with columns
+    o,h,l,c,v,end (timestamp of the candle's last 30-min bar), date."""
+    mins=(b.index.hour*60+b.index.minute)-570
+    key=np.zeros(len(b),dtype=int) if tf=="1D" else (np.asarray(mins)//(240 if tf=="4h" else 120)).astype(int)
+    g=b.assign(_d=b.index.normalize(),_k=key,_t=b.index)
+    grp=g.groupby(["_d","_k"],sort=True)
+    out=pd.DataFrame({"o":grp["o"].first(),"h":grp["h"].max(),"l":grp["l"].min(),"c":grp["c"].last(),"v":grp["v"].sum(),"end":grp["_t"].last()}).reset_index()
+    out["date"]=out["_d"]
+    return out.drop(columns=["_d","_k"])
+
+
+def tf_rotation_trades(b, sec_close, spy_close, earnings, tf, mode="leader", start="2018-03-01", max_hold=15):
+    """Pure. b: RTH 30-min bars (ET-naive index; o,h,l,c,v). sec_close/spy_close: daily closes (date index).
+    Returns trade dicts {sig,fill_t,exit_t,risk_pct,r,ret,mfe1,year,fill_hour}."""
+    if b is None or len(b)<1500: return []
+    day=_tf_bucket_bars(b,"1D")
+    dd=pd.DataFrame({"o":day["o"].values,"c":day["c"].values},index=pd.DatetimeIndex(day["date"]))
+    S=sec_close.reindex(dd.index).ffill(); P=spy_close.reindex(dd.index).ffill()
+    c=dd["c"]; sma20=c.rolling(20).mean(); sma50=c.rolling(50).mean()
+    rs=c/S; rs20=rs.rolling(20).mean(); rsec=S/P; rsec20=rsec.rolling(20).mean()
+    wkkey=np.array([t.isocalendar()[0]*100+t.isocalendar()[1] for t in dd.index])
+    wk_open=dd["o"].groupby(wkkey).transform("first")
+    rot=((rsec>rsec20)&(rsec>rsec.shift(10))).values
+    lead=((rs>rs20)&(c>sma50)&(c>wk_open)).values
+    lag=((rs<rs20)&((c/c.shift(20)-1)<=(S/S.shift(20)-1)-0.02)&(c>sma50)).values
+    s20=sma20.values
+    dates=list(dd.index); didx={d:i for i,d in enumerate(dates)}; nd=len(dates)
+    E=sorted(pd.Timestamp(x).normalize() for x in (earnings or []))
+    T=_tf_bucket_bars(b,tf)
+    h=T["h"].values; l=T["l"].values; cc=T["c"].values; ends=list(T["end"]); tdate=list(T["date"])
+    bo=b["o"].values; bh=b["h"].values; bl=b["l"].values; bc=b["c"].values; bt=b.index; bd=bt.normalize()
+    bpos={t:i for i,t in enumerate(bt)}
+    dates64=np.array(dates,dtype="datetime64[ns]")
+    trades=[]; busy=None; st=pd.Timestamp(start)
+    for k in range(2,len(T)):
+        if tdate[k]<st or (busy is not None and ends[k]<=busy): continue
+        di=didx.get(tdate[k])
+        if di is None: continue
+        fd=di if tf=="1D" else di-1
+        if fd<60: continue
+        t0=_strat_type(h[k],l[k],h[k-1],l[k-1]); t1=_strat_type(h[k-1],l[k-1],h[k-2],l[k-2]); rng=h[k]-l[k]
+        if mode=="laggard": ok=bool(rot[fd] and lag[fd]) and (t0=="2D" or (t0=="1" and t1=="2D"))
+        else: ok=bool(rot[fd] and lead[fd]) and ((t0=="1" and t1=="2U") or (t0=="2D" and rng>0 and cc[k]>=l[k]+.5*rng and cc[k]>s20[fd]))
+        if not ok: continue
+        entry=h[k]+.01; stop=l[k]; risk=entry-stop
+        p0=bpos.get(ends[k])
+        if risk<=0 or p0 is None: continue
+        at_close=(ends[k].hour*60+ends[k].minute)>=930
+        last_d=dates[min(nd-1,di+(2 if (tf=="1D" or at_close) else 1))]   # 2 sessions of wall clock
+        fill=None; p=p0+1
+        while p<len(bt) and bd[p]<=last_d:
+            if bl[p]<=stop: break
+            if bh[p]>=entry:
+                fill="skip" if bo[p]>entry*1.005 else max(bo[p],entry)
+                break
+            p+=1
+        if fill is None or fill=="skip": continue
+        fdi=didx.get(bd[p],0)
+        cap_i=min(nd-1,fdi+max_hold-1)
+        nxt=[e for e in E if e>=bd[p]]
+        if nxt:
+            ei=didx.get(nxt[0]); ei=int(np.searchsorted(dates64,np.datetime64(nxt[0]))) if ei is None else ei
+            if ei-1<=fdi: continue
+            cap_i=min(cap_i,ei-1)
+        cap_d=dates[cap_i]
+        half=fill+.5*risk; tgt=fill+2*risk; stp=stop; o1=o2=True; res=[]; mfe1=False; q=p; qe=p
+        while q<len(bt) and bd[q]<=cap_d and (o1 or o2):
+            qe=q
+            if q>p:
+                if bl[q]<=stp:
+                    px=min(bo[q],stp)
+                    if o1: res.append(px); o1=False
+                    if o2: res.append(px); o2=False
+                    break
+                if bh[q]>=fill*1.01: mfe1=True
+                if o1 and bh[q]>=half: res.append(max(bo[q],half)); o1=False; stp=max(stp,fill)
+                if o2 and bh[q]>=tgt: res.append(max(bo[q],tgt)); o2=False
+            q+=1
+        while len(res)<2: res.append(bc[qe])
+        trades.append({"sig":str(ends[k]),"fill_t":str(bt[p]),"exit_t":str(bt[qe]),"risk_pct":100*risk/fill,
+                       "r":float(np.mean([(x-fill)/risk for x in res])),"ret":100*float(np.mean([x/fill-1 for x in res])),
+                       "mfe1":mfe1,"year":int(bt[p].year),"fill_hour":int(bt[p].hour)})
+        busy=bt[qe]
+    return trades
+
+
+def _tf_summary(tr, weeks):
+    if not tr: return "n 0"
+    n=len(tr); w=sum(1 for x in tr if x["r"]>0)
+    return (f"n {n} ({n/max(weeks,1):.1f}/wk) win {100*w/n:.1f}% avgR {np.mean([x['r'] for x in tr]):+.3f} avg {np.mean([x['ret'] for x in tr]):+.2f}% "
+            f"+1%-before-stop {100*np.mean([x['mfe1'] for x in tr]):.0f}% stop dist {np.median([x['risk_pct'] for x in tr]):.2f}%")
+
+
+def print_tf_compare(limit=None):
+    TF_STATE["running"]=True
+    P=lambda x: print(x,flush=True)
+    try:
+        LST={}
+        for src in (ROTATION_BT_LIST,ROTATION_OOS_LIST):
+            for k_,v in src.items(): LST[k_]=(LST.get(k_,"")+" "+v).strip()
+        sec_of={}
+        for k_,v in LST.items():
+            for t in v.split(): sec_of.setdefault(t,k_)
+        names=sorted(sec_of)[:limit] if limit else sorted(sec_of)
+        def daily_close(sym):
+            arr=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/bars",{"symbols":sym,"timeframe":"1Day","start":"2017-06-01T00:00:00Z","adjustment":"all","feed":ALPACA_STOCK_FEED,"limit":10000},pages=3) or {}
+            a=arr.get(sym) or []
+            return pd.Series([float(x["c"]) for x in a],index=pd.DatetimeIndex([pd.Timestamp(x["t"]).tz_convert("America/New_York").tz_localize(None).normalize() for x in a]))
+        closes={e:daily_close(e) for e in list(LST)+["SPY"]}
+        P(f"[tf] trigger timeframe test · {len(names)} names (in + out of sample) · 2018-03+ · daily filter, STRAT trigger on 1D / 4h / 2h candles · same 30-min fills and exits")
+        res={(tf,m):[] for tf in ("1D","4h","2h") for m in ("leader","laggard")}
+        first=None; lastd=None; done=0
+        for t in names:
+            try:
+                sym=t.replace("-",".")
+                got=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/bars",{"symbols":sym,"timeframe":"30Min","start":"2017-06-01T00:00:00Z","adjustment":"all","feed":ALPACA_STOCK_FEED,"limit":10000},pages=12) or {}
+                a=got.get(sym) or []
+                if len(a)<3000: P(f"[tf skip] {t} {len(a)} bars"); continue
+                idx=pd.DatetimeIndex([pd.Timestamp(x["t"]).tz_convert("America/New_York").tz_localize(None) for x in a])
+                b=pd.DataFrame({"o":[float(x["o"]) for x in a],"h":[float(x["h"]) for x in a],"l":[float(x["l"]) for x in a],"c":[float(x["c"]) for x in a],"v":[float(x.get("v") or 0) for x in a]},index=idx)
+                mm=b.index.hour*60+b.index.minute; b=b[(mm>=570)&(mm<960)]
+                E=_bt_earnings(t)
+                for tf in ("1D","4h","2h"):
+                    for m in ("leader","laggard"):
+                        res[(tf,m)]+=tf_rotation_trades(b,closes[sec_of[t]],closes["SPY"],E,tf,m)
+                first=min(first or b.index[0],b.index[0]); lastd=max(lastd or b.index[-1],b.index[-1]); done+=1
+                if done%25==0: P(f"[tf progress] {done}/{len(names)}")
+            except Exception as e:
+                P(f"[tf err] {t}: {e}")
+        weeks=max(1,(pd.Timestamp(lastd)-pd.Timestamp("2018-03-01")).days/7) if lastd is not None else 1
+        for m in ("leader","laggard"):
+            for tf in ("1D","4h","2h"):
+                tr=res[(tf,m)]
+                P(f"[tf {m} {tf}] {_tf_summary(tr,weeks)}")
+                yrs=sorted({x['year'] for x in tr})
+                P(f"[tf {m} {tf} by year] "+" | ".join(f"{y} n{sum(1 for x in tr if x['year']==y)} win {100*np.mean([x['r']>0 for x in tr if x['year']==y]):.0f}% R {np.mean([x['r'] for x in tr if x['year']==y]):+.2f}" for y in yrs))
+                if tf!="1D" and tr:
+                    am=[x for x in tr if x["fill_hour"]<13]; pm=[x for x in tr if x["fill_hour"]>=13]
+                    P(f"[tf {m} {tf} fill time] morning {_tf_summary(am,weeks)} || afternoon {_tf_summary(pm,weeks)}")
+        P(f"[tf done] {done} names")
+    except Exception as e:
+        P(f"[tf] failed: {e}")
+    finally:
+        TF_STATE["running"]=False
+
+
+@app.get("/api/backtest/tf/print")
+def api_backtest_tf_print():
+    if TF_STATE["running"] or time.time()-TF_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
+    TF_STATE["last"]=time.time()
+    try: lim=int(request.args.get("limit") or 0) or None
+    except Exception: lim=None
+    threading.Thread(target=print_tf_compare,args=(lim,),daemon=True,name="bt-tf").start()
+    return jsonify({"ok":True,"queued":True})
 
 
 @app.get("/api/backtest/freq/print")
