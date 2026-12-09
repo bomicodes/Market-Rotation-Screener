@@ -1,3 +1,8 @@
+v38.43 (2026-12-08) - trigger timeframe test (log only)
+- /api/backtest/tf/print (workflow kind=tf, tf_small = 10 names): daily rotation filter, STRAT trigger on 1D / 4h / 2h
+  candles, identical 30-min fills and exits (2-session buy-stop, 0.5% skip, cancel on stop, half +0.5R then BE, 2R,
+  15 sessions, out before earnings). Log [tf ...].
+
 v38.42 (2026-12-08) - 20-trade trial + rotation signals on completed bars only
 - Rotation board no longer reads today's half-formed daily bar during the session (before 16:00 ET).
   Midday, the board is last night's board (what gets logged), not new intraday signals.

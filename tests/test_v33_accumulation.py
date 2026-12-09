@@ -854,3 +854,37 @@ def test_trial_score_verdicts():
     r=trial_score(wins+loss); assert r["verdict"]=="pass" and r["win_rate"]==60 and r["avg_r"]>0
     r=trial_score(wins[:10]+loss+[{"date":"2026-12-30","ticker":"L","result":-1.0,"unit":"R"}]*2)
     assert r["verdict"]=="fail"
+
+
+# ---- v38.43: trigger timeframe test engine ----
+def _mk30(days=320, seed=1):
+    import numpy as np, pandas as pd
+    rng=np.random.default_rng(seed); ts=[]
+    d0=pd.Timestamp("2018-01-02")
+    for d in pd.bdate_range(d0,periods=days):
+        for k in range(13): ts.append(d+pd.Timedelta(minutes=570+30*k))
+    n=len(ts); px=100*np.exp(np.cumsum(rng.normal(0.0002,0.004,n)))
+    o=np.r_[px[0],px[:-1]]; h=np.maximum(o,px)*1.002; l=np.minimum(o,px)*0.998
+    return pd.DataFrame({"o":o,"h":h,"l":l,"c":px,"v":1000.0},index=pd.DatetimeIndex(ts))
+
+def test_tf_bucket_bars_sessions():
+    from app import _tf_bucket_bars
+    b=_mk30(5)
+    assert len(_tf_bucket_bars(b,"1D"))==5
+    assert len(_tf_bucket_bars(b,"4h"))==10
+    assert len(_tf_bucket_bars(b,"2h"))==20
+    f=_tf_bucket_bars(b,"4h")
+    assert str(f["end"].iloc[0])[11:16]=="13:00" and str(f["end"].iloc[1])[11:16]=="15:30"
+
+def test_tf_rotation_trades_runs_and_is_sane():
+    import pandas as pd
+    from app import tf_rotation_trades, _tf_bucket_bars
+    b=_mk30(320)
+    dd=_tf_bucket_bars(b,"1D"); idx=pd.DatetimeIndex(dd["date"])
+    sec=pd.Series(dd["c"].values*0.0+100.0,index=idx)*pd.Series([1+0.0005*i for i in range(len(idx))],index=idx)
+    spy=pd.Series(100.0,index=idx)
+    for tf in ("1D","4h","2h"):
+        for m in ("leader","laggard"):
+            tr=tf_rotation_trades(b,sec,spy,[],tf,m)
+            for x in tr:
+                assert -1.6<=x["r"]<=2.01 and x["fill_t"]<=x["exit_t"]
