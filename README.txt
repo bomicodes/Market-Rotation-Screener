@@ -1,3 +1,12 @@
+v38.42 (2026-12-08) - 20-trade trial + rotation signals on completed bars only
+- Rotation board no longer reads today's half-formed daily bar during the session (before 16:00 ET).
+  Midday, the board is last night's board (what gets logged), not new intraday signals.
+- Each board row gets a live status during the session (5-min bars): waiting / filled / stopped /
+  skipped (opened past the skip level) / cancelled (stop traded first). Shown on the cards and the digest.
+- New /api/trial + "20-trade trial" panel on Tonight: rotation leaders/laggards (R) + post-earnings late
+  calls (option %), from 2026-12-08 signals. Pass = 55%+ winners and a positive average after 20 closed.
+- Page stripped to the two tested lanes: Accum/Dist, Earnings, Catalysts tabs and the Tools menu hidden.
+
 v38.41
 - Post-earnings scan adds watch-only BOUNCE cards: day 1 dropped >=3% below the pre-report close, recovered into the top 40% of the day's range, volume >=1.2x by 3 pm; ~0.30-delta weekly call shown, no buy plan; logged as kind=bounce and graded nightly with its own record (page header, digest).
 

@@ -814,3 +814,43 @@ def test_pe_cont_record_has_bounce():
     import app
     r=app.pe_cont_record()
     assert "bounce_watch" in r and "puts_watch" in r
+
+
+# ---- v38.42: live rotation status, completed bars, trial scorecard ----
+def _b(o,h,l,c): return {"o":o,"h":h,"l":l,"c":c}
+
+def test_rotation_today_status_filled_and_stopped():
+    from app import rotation_today_status as f
+    assert f(25.18,24.36,25.31,[])["status"]=="waiting"
+    r=f(25.18,24.36,25.31,[_b(24.6,24.9,24.55,24.8),_b(24.8,25.4,24.8,25.2)])
+    assert r["status"]=="filled" and r["fill"]==25.18
+    r=f(25.18,24.36,25.31,[_b(24.6,25.3,24.6,25.2),_b(25.2,25.2,24.3,24.4)])
+    assert r["status"]=="stopped"
+
+def test_rotation_today_status_skip_and_cancel():
+    from app import rotation_today_status as f
+    assert f(25.18,24.36,25.31,[_b(25.5,25.9,25.4,25.8)])["status"]=="skipped"
+    assert f(25.18,24.36,25.31,[_b(24.6,24.7,24.3,24.5),_b(24.5,25.5,24.5,25.4)])["status"]=="cancelled"
+    assert f(25.18,24.36,25.31,[_b(24.6,25.3,24.3,25.0)])["status"]=="cancelled"   # same bar: conservative
+
+def test_completed_bars_only_drops_today_during_session():
+    import pandas as pd
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from app import _completed_bars_only
+    idx=pd.to_datetime(["2026-12-07","2026-12-08"])
+    df=pd.DataFrame({"Close":[1.0,2.0]},index=idx)
+    mid=datetime(2026,12,8,12,0,tzinfo=ZoneInfo("America/New_York"))
+    assert len(_completed_bars_only({"X":df},now=mid)["X"])==1
+    late=datetime(2026,12,8,17,0,tzinfo=ZoneInfo("America/New_York"))
+    assert len(_completed_bars_only({"X":df},now=late)["X"])==2
+
+def test_trial_score_verdicts():
+    from app import trial_score
+    r=trial_score([{"date":"2026-12-09","ticker":"A","result":1.0,"unit":"R"}])
+    assert r["verdict"]=="running" and r["closed"]==1 and r["win_rate"]==100
+    wins=[{"date":f"2026-12-{10+i:02d}","ticker":"W","result":0.8,"unit":"R"} for i in range(12)]
+    loss=[{"date":f"2026-12-{10+i:02d}","ticker":"L","result":-1.0,"unit":"R"} for i in range(8)]
+    r=trial_score(wins+loss); assert r["verdict"]=="pass" and r["win_rate"]==60 and r["avg_r"]>0
+    r=trial_score(wins[:10]+loss+[{"date":"2026-12-30","ticker":"L","result":-1.0,"unit":"R"}]*2)
+    assert r["verdict"]=="fail"
