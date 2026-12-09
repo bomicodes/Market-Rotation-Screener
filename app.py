@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.45"
+APP_VERSION = "38.46"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -10147,7 +10147,7 @@ def print_tf_compare(limit=None):
             try:
                 sym=t.replace("-",".")
                 # v38.45: single-symbol endpoint, deep paging (the multi-symbol call stopped after ~1.5 years)
-                a=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/{sym}/bars",{"timeframe":"30Min","start":"2017-06-01T00:00:00Z","adjustment":"all","feed":ALPACA_STOCK_FEED,"limit":10000},pages=60) or []
+                a=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/{sym}/bars",{"timeframe":"30Min","start":"2017-06-01T00:00:00Z","adjustment":"all","feed":ALPACA_STOCK_FEED,"limit":10000},pages=90) or []
                 if done<6 or len(a)<3000: P(f"[tf data] {t} {len(a)} bars {str(a[0]['t'])[:10] if a else '-'} → {str(a[-1]['t'])[:10] if a else '-'}")
                 if len(a)<3000: continue
                 idx=pd.DatetimeIndex([pd.Timestamp(x["t"]).tz_convert("America/New_York").tz_localize(None) for x in a])
