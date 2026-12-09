@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.41"
+APP_VERSION = "38.42"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -5431,6 +5431,64 @@ def api_setup_log():
     except Exception as e:return jsonify({"ok":False,"error":str(e)}),500
 
 
+# ---------------------------------------------------------------------------
+# v38.42 20-TRADE TRIAL (user, 12/8): only the two tested lanes, taken as written.
+# Rotation leaders/laggards (graded in R by the setup log) and the post-earnings
+# day-1 late call (graded in option % by the pe-cont log). Pass bar: >=55% wins
+# and positive average after 20 closed trades.
+# ---------------------------------------------------------------------------
+TRIAL_START="2026-12-08"; TRIAL_N=20; TRIAL_WIN=55
+
+
+def trial_score(items, n_target=TRIAL_N, win_bar=TRIAL_WIN):
+    """Pure. items: [{date,ticker,lane,result,unit}] closed trades (result >0 = win). Returns the scorecard."""
+    cl=sorted(items or [],key=lambda x:str(x.get("date")))
+    n=len(cl); w=sum(1 for x in cl if (x.get("result") or 0)>0)
+    rot=[x["result"] for x in cl if x.get("unit")=="R"]; pe=[x["result"] for x in cl if x.get("unit")=="%"]
+    wr=round(100*w/n) if n else None
+    avg_ok=(not rot or float(np.mean(rot))>0) and (not pe or float(np.mean(pe))>0)
+    if n<n_target: verdict="running"
+    else: verdict="pass" if (wr>=win_bar and avg_ok) else "fail"
+    return {"closed":n,"target":n_target,"wins":w,"win_rate":wr,"win_bar":win_bar,
+            "avg_r":round(float(np.mean(rot)),2) if rot else None,"avg_pct":round(float(np.mean(pe)),1) if pe else None,
+            "verdict":verdict,"trades":list(reversed(cl))[:25]}
+
+
+def trial_payload():
+    items=[]; open_=[]
+    try:
+        backend=_setup_storage_backend()
+        with _setup_db() as con:
+            _setup_log_table(con,backend); con.commit()
+            q=("SELECT trade_date,ticker,lane,outcome FROM setup_log WHERE trade_date>=%s AND lane IN ('rotation_strat','rotation_laggard')" if backend=="postgresql"
+               else "SELECT trade_date,ticker,lane,outcome FROM setup_log WHERE trade_date>=? AND lane IN ('rotation_strat','rotation_laggard')")
+            rows=con.execute(q,(TRIAL_START,)).fetchall()
+        for r in rows:
+            rr=dict(r) if hasattr(r,"keys") else dict(zip(("trade_date","ticker","lane","outcome"),r))
+            oc=json.loads(rr["outcome"]) if rr.get("outcome") else {}; st=oc.get("status")
+            if st in ("win","loss","timeout") and oc.get("r") is not None:
+                items.append({"date":rr["trade_date"],"ticker":rr["ticker"],"lane":rr["lane"],"result":round(float(oc["r"]),2),"unit":"R"})
+            elif st=="open": open_.append({"date":rr["trade_date"],"ticker":rr["ticker"],"lane":rr["lane"]})
+    except Exception as e: print(f"[trial] record: {e}",flush=True)
+    try:
+        for x in _kv_get("pe-cont-log",[]) or []:
+            if x.get("watch") or (x.get("kind") or ("continuation" if x.get("side","C")=="C" else "mirror put"))!="continuation": continue
+            d=str(x.get("date") or x.get("asof") or "")[:10]
+            if d<TRIAL_START: continue
+            oc=x.get("outcome") or {}
+            if oc.get("status")=="closed" and oc.get("pct") is not None:
+                items.append({"date":d,"ticker":x.get("ticker"),"lane":"pe_cont","result":round(float(oc["pct"]),1),"unit":"%"})
+            else: open_.append({"date":d,"ticker":x.get("ticker"),"lane":"pe_cont"})
+    except Exception as e: print(f"[trial] pe: {e}",flush=True)
+    return {"start":TRIAL_START,**trial_score(items),"open":open_}
+
+
+@app.get("/api/trial")
+def api_trial():
+    try: return jsonify({"ok":True,**trial_payload()})
+    except Exception as e: return jsonify({"ok":False,"error":str(e)}),500
+
+
 @app.get("/api/track-record")
 def api_track_record():
     try:return jsonify({"ok":True,**track_record_payload()})
@@ -7390,8 +7448,77 @@ def _weekly_otm_pick(t, entry, spot, today=None):
     return best[1] if best else None
 
 
+def _completed_bars_only(data, now=None):
+    """v38.42: before 16:00 ET on a weekday, drop today's still-forming daily bar so rotation signals
+    match the backtest (signals on completed daily bars only). Pure apart from the clock."""
+    now=now or _et_now()
+    if now.weekday()>=5 or (now.hour*60+now.minute)>=960: return data
+    today=pd.Timestamp(now.date()); out={}
+    for k,df in (data or {}).items():
+        try:
+            idx=pd.DatetimeIndex(df.index)
+            if idx.tz is not None: idx=idx.tz_convert("America/New_York").tz_localize(None)
+            out[k]=df[np.asarray(idx.normalize()<today)]
+        except Exception: out[k]=df
+    return out
+
+
+def rotation_today_status(entry, stop, skip_above, bars):
+    """v38.42, pure. bars: today's intraday bars in time order ({o,h,l,c}). Returns the live state of a
+    rotation buy-stop: waiting / skipped (opened past the skip level) / cancelled (stop traded first) /
+    filled / stopped (filled, then the stop traded). A bar that touches both the trigger and the stop
+    before a fill counts as cancelled (conservative, same as the grader's tie rule)."""
+    if not bars: return {"status":"waiting"}
+    try:
+        o=float(bars[0]["o"]); last=float(bars[-1]["c"])
+        hi=max(float(b["h"]) for b in bars); lo=min(float(b["l"]) for b in bars)
+    except Exception: return {"status":"waiting"}
+    base={"open":round(o,2),"last":round(last,2),"high":round(hi,2),"low":round(lo,2)}
+    if skip_above and o>float(skip_above): return {**base,"status":"skipped"}
+    fill=None
+    for b in bars:
+        h=float(b["h"]); l=float(b["l"])
+        if fill is None:
+            if l<=stop: return {**base,"status":"cancelled"}
+            if h>=entry: fill=max(float(b["o"]),entry)
+        elif l<=stop:
+            return {**base,"status":"stopped","fill":round(fill,2)}
+    if fill is None: return {**base,"status":"waiting"}
+    return {**base,"status":"filled","fill":round(fill,2)}
+
+
+_ROT_LIVE={"t":0.0,"key":"","bars":{}}
+
+
+def _rotation_live_status(rows):
+    """v38.42: attach today's status to each board row during the session (5-min Alpaca bars, cached 3 min)."""
+    if not rows or not market_open_now(): return rows
+    syms=sorted({z["ticker"] for z in rows}); key=",".join(syms)
+    now=time.time()
+    if _ROT_LIVE["key"]!=key or now-_ROT_LIVE["t"]>180:
+        bars={}
+        try:
+            d=_et_now().date()
+            start=pd.Timestamp(f"{d} 09:30",tz="America/New_York").tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+            amap={s_:s_.replace("-",".") for s_ in syms}; back={v:k for k,v in amap.items()}
+            got=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/bars",{"symbols":",".join(amap.values()),"timeframe":"5Min","start":start,
+                                   "adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":10000},pages=4) or {}
+            for k,arr in got.items(): bars[back.get(k,k)]=arr
+        except Exception as e:
+            print(f"[rotation live] {e}",flush=True)
+        _ROT_LIVE.update({"t":now,"key":key,"bars":bars})
+    out=[]
+    for z in rows:
+        z=dict(z)
+        try: z["today"]=rotation_today_status(float(z["entry"]),float(z["stop"]),z.get("skip_above"),_ROT_LIVE["bars"].get(z["ticker"]) or [])
+        except Exception: pass
+        out.append(z)
+    return out
+
+
 def rotation_strat_payload(budget=250, top=8, weekly=True):
     memberships,data,rrg=_group_universe()
+    data=_completed_bars_only(data)   # v38.42: no signals on a half-formed bar
     spy=data.get("SPY"); cands=[]; seen=0; above=[]
     for t,gl in memberships.items():
         secs=[g for g in gl if g in SECTORS]
@@ -7582,6 +7709,17 @@ def _weekly_label(z):
     return head+f" → sell half at ${w['base_hit_at']} (+{w['base_hit_pct']}% of your fill); runner: stop at your fill price, hold to the day before expiration or the sell-by date"
 
 
+def _today_label(z):
+    t=z.get("today") or {}
+    st=t.get("status")
+    if not st: return ""
+    if st=="filled": return f" · TODAY: FILLED ~{t.get('fill')} (now {t.get('last')})"
+    if st=="stopped": return f" · TODAY: filled ~{t.get('fill')} then STOPPED (now {t.get('last')})"
+    if st=="skipped": return f" · TODAY: SKIPPED, opened {t.get('open')} above the skip level"
+    if st=="cancelled": return f" · TODAY: CANCELLED, traded the stop first (now {t.get('last')})"
+    return f" · TODAY: waiting (now {t.get('last')})" if t.get("last") is not None else " · TODAY: waiting"
+
+
 def rotation_strat_lines(payload):
     rows=(payload or {}).get("rows") or []
     br=(payload or {}).get("breadth")
@@ -7596,7 +7734,7 @@ def rotation_strat_lines(payload):
                 f" · flow: {(z.get('flow') or {}).get('read')} (score {(z.get('flow') or {}).get('score')}, {(z.get('flow') or {}).get('bias')})"
                 f" · earnings {z.get('next_earnings')} ({z.get('days_to_earnings')}d){(' · SELL BY '+str(z.get('sell_by'))+' close') if z.get('sell_by') else ''}"
                 f" · score {z.get('core_score')} ({', '.join(z.get('reasons') or []) or 'no extras'})"
-                f"{_weekly_label(z)}{(' · EVENT '+z['event_ahead']['label']+' '+z['event_ahead']['date']) if z.get('event_ahead') else ''}"
+                f"{_weekly_label(z)}{(' · EVENT '+z['event_ahead']['label']+' '+z['event_ahead']['date']) if z.get('event_ahead') else ''}{_today_label(z)}"
                 for z in rr[k:k+2]))
     return out
 
@@ -7607,7 +7745,10 @@ def api_rotation_strat():
         try: budget=int(float(request.args.get("budget") or 250))
         except Exception: budget=250
         force=request.args.get("refresh")=="1"
-        payload,stale,err=cached_refresh_safe(f"rotstrat-v3835:{budget}",lambda:rotation_strat_payload(budget),force=force,ttl=6*3600)
+        payload,stale,err=cached_refresh_safe(f"rotstrat-v3842:{budget}",lambda:rotation_strat_payload(budget),force=force,ttl=6*3600)
+        payload=dict(payload or {})
+        try: payload["rows"]=_rotation_live_status(payload.get("rows") or [])
+        except Exception: pass
         return jsonify({"ok":True,**payload,"stale":stale,"refresh_error":err})
     except Exception as e:return jsonify({"ok":False,"error":str(e)}),500
 
@@ -13266,6 +13407,7 @@ body.v32 [hidden]{display:none!important}.v32LogForm input{width:72px;min-height
       <button type="button" data-v32-filter="focus" title="Only the setups with the best record: pullbacks with the trend, failed-bounce puts, and Strong post-earnings strangles">Focus</button><button type="button" data-v32-filter="all" class="on">All</button><button type="button" data-v32-filter="long">Long</button><button type="button" data-v32-filter="short">Short</button><button type="button" data-v32-filter="laggard">Laggards</button><button type="button" data-v32-filter="base">Bases</button><button type="button" data-v32-filter="pead">Earnings drift</button>
      </div>
     </div>
+    <section class="v32Panel v38RotWrap" id="v38Trial"><div class="v32PanelHead"><h2>20-trade trial · two tested lanes</h2><span id="v38TrialSub" class="v32Muted">Loading…</span></div><div id="v38TrialBody"></div></section>
     <section class="v32Panel v38RotWrap" id="v38Pec"><div class="v32PanelHead"><h2>Post-earnings continuation · scan 2:00 pm CT</h2><span id="v38PecSub" class="v32Muted">Loading…</span></div><div id="v38PecCards"></div></section>
 <script>
 (function(){
@@ -13357,6 +13499,12 @@ body.v32 [hidden]{display:none!important}.v32LogForm input{width:72px;min-height
   var near=(z.close!=null&&z.entry)?(100*(z.entry-z.close)/z.close):null;
   var status=z.sell_by?'Sell by '+esc(z.sell_by)+' · '+(z.event_ahead?esc(z.event_ahead.label):'earnings'):((z.day2?'Day 2 of 2 · ':'Trigger set · ')+'2U above '+usd(z.entry)+(near!=null?' · '+Math.abs(near).toFixed(1)+'% away':''));
   var statusColor=z.sell_by?"#F2B84B":edge;
+  var td=z.today||{};
+  if(td.status==="filled"){status='Filled today ~'+usd(td.fill)+' · now '+usd(td.last);statusColor='#3DD68C'}
+  else if(td.status==="stopped"){status='Filled ~'+usd(td.fill)+', then stopped · now '+usd(td.last);statusColor='#FF8A78'}
+  else if(td.status==="skipped"){status='Skipped · opened '+usd(td.open)+', above '+usd(z.skip_above);statusColor='#8B97A6'}
+  else if(td.status==="cancelled"){status='Cancelled · traded '+usd(z.stop)+' before triggering';statusColor='#8B97A6'}
+  else if(td.status==="waiting"&&td.last!=null){status+=' · now '+usd(td.last)}
   var sum=(lag?'Laggard catching up to its sector':'Sector leader')+' · '+esc(z.parent)+' is '+(z.sector_vs_spy_20d>=0?'+':'')+esc(z.sector_vs_spy_20d)+'% vs SPY over 20 days, '+esc(z.ticker)+' is '+(z.rs_vs_sector_20d>=0?'+':'')+esc(z.rs_vs_sector_20d)+'% vs its sector.';
   var ladder=(typeof v32Ladder==="function")?v32Ladder("bullish",z.stop,z.entry,z.target,z.close):'';
   var chips=(z.reasons||[]).slice(0,4).map(function(r){return '<span>'+esc(r)+'</span>'}).join('');
@@ -19147,6 +19295,42 @@ setTimeout(async()=>{try{await window.__v349Gate;v37LoadCatalysts()}catch(e){}},
  setTimeout(patch,4000); setTimeout(patch,9000);
 })();
 </script>
+<script>
+/* v38.42: trial scorecard + strip the page to the two tested lanes */
+(function(){
+ function esc(x){return String(x==null?"":x).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+ function strip(){
+  ['bases','earnings','catalysts'].forEach(function(k){document.querySelectorAll('[data-v32-nav="'+k+'"]').forEach(function(b){b.style.display='none'})});
+  document.querySelectorAll('.v32Tools').forEach(function(t){t.style.display='none'});
+  var cm=document.getElementById('v37CatMini'); if(cm&&cm.closest('section'))cm.closest('section').style.display='none';
+ }
+ function trial(){
+  var sub=document.getElementById('v38TrialSub'), host=document.getElementById('v38TrialBody'); if(!host)return;
+  fetch('/api/trial').then(function(r){return r.json()}).then(function(j){
+   if(!j||!j.ok){sub.textContent='unavailable';return}
+   var v=j.verdict==='pass'?'<b style="color:#3DD68C">PASSED</b>':(j.verdict==='fail'?'<b style="color:#FF8A78">MISSED THE BAR</b>':'running');
+   sub.innerHTML='since '+esc(j.start)+' · '+v;
+   var pct=Math.min(100,Math.round(100*(j.closed||0)/(j.target||20)));
+   var tile=function(k,val,col){return '<div><div class="v32Muted" style="font-size:12px">'+k+'</div><div class="v32Num" style="font-size:20px;font-weight:700;color:'+(col||'#E6EDF3')+'">'+val+'</div></div>'};
+   var wrCol=j.win_rate==null?null:(j.win_rate>=j.win_bar?'#3DD68C':'#F2B84B');
+   var html='<div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:6px 0 10px">'+
+    tile('Closed',(j.closed||0)+' / '+(j.target||20))+
+    tile('Win rate',j.win_rate==null?'—':j.win_rate+'%',wrCol)+
+    tile('Rotation avg',j.avg_r==null?'—':(j.avg_r>0?'+':'')+j.avg_r+'R',j.avg_r==null?null:(j.avg_r>0?'#3DD68C':'#FF8A78'))+
+    tile('Post-earnings avg',j.avg_pct==null?'—':(j.avg_pct>0?'+':'')+j.avg_pct+'%',j.avg_pct==null?null:(j.avg_pct>0?'#3DD68C':'#FF8A78'))+'</div>'+
+    '<div style="height:6px;background:#1A2330;border-radius:99px;overflow:hidden"><div style="height:6px;width:'+pct+'%;background:#3DD68C"></div></div>'+
+    '<div class="v32Muted" style="font-size:12.5px;margin-top:8px;line-height:1.5">Rules: take every rotation buy-stop and every 2:00 pm post-earnings call exactly as written, same small size. '+
+    'Pass = at least '+esc(j.win_bar)+'% winners and a positive average after '+esc(j.target)+' closed trades. Miss = stop building.</div>';
+   if((j.open||[]).length)html+='<div style="font-size:12.5px;margin-top:6px;color:#B7C2CF">Open or waiting: '+j.open.map(function(x){return esc(x.ticker)}).join(', ')+'</div>';
+   if((j.trades||[]).length)html+='<div style="font-size:12.5px;margin-top:6px;color:#B7C2CF">Closed: '+j.trades.map(function(x){var c=x.result>0?'#3DD68C':'#FF8A78';return '<span style="color:'+c+'">'+esc(x.ticker)+' '+(x.result>0?'+':'')+esc(x.result)+(x.unit==='R'?'R':'%')+'</span>'}).join(' · ')+'</div>';
+   host.innerHTML=html;
+  }).catch(function(){sub.textContent='unavailable'});
+ }
+ function go(){try{strip()}catch(e){}trial()}
+ if(document.readyState==="complete")go();else window.addEventListener("load",go);
+})();
+</script>
+
 """
 @app.errorhandler(500)
 def internal_error(err):
