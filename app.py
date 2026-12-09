@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.43"
+APP_VERSION = "38.44"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -10042,7 +10042,7 @@ def _tf_bucket_bars(b, tf):
     return out.drop(columns=["_d","_k"])
 
 
-def tf_rotation_trades(b, sec_close, spy_close, earnings, tf, mode="leader", start="2018-03-01", max_hold=15):
+def tf_rotation_trades(b, sec_close, spy_close, earnings, tf, mode="leader", start="2018-03-01", max_hold=15, min_risk=0.003):
     """Pure. b: RTH 30-min bars (ET-naive index; o,h,l,c,v). sec_close/spy_close: daily closes (date index).
     Returns trade dicts {sig,fill_t,exit_t,risk_pct,r,ret,mfe1,year,fill_hour}."""
     if b is None or len(b)<1500: return []
@@ -10077,7 +10077,7 @@ def tf_rotation_trades(b, sec_close, spy_close, earnings, tf, mode="leader", sta
         if not ok: continue
         entry=h[k]+.01; stop=l[k]; risk=entry-stop
         p0=bpos.get(ends[k])
-        if risk<=0 or p0 is None: continue
+        if risk<entry*min_risk or p0 is None: continue   # v38.44: no near-zero-range trigger candles
         at_close=(ends[k].hour*60+ends[k].minute)>=930
         last_d=dates[min(nd-1,di+(2 if (tf=="1D" or at_close) else 1))]   # 2 sessions of wall clock
         fill=None; p=p0+1
@@ -10120,7 +10120,7 @@ def tf_rotation_trades(b, sec_close, spy_close, earnings, tf, mode="leader", sta
 def _tf_summary(tr, weeks):
     if not tr: return "n 0"
     n=len(tr); w=sum(1 for x in tr if x["r"]>0)
-    return (f"n {n} ({n/max(weeks,1):.1f}/wk) win {100*w/n:.1f}% avgR {np.mean([x['r'] for x in tr]):+.3f} avg {np.mean([x['ret'] for x in tr]):+.2f}% "
+    return (f"n {n} ({n/max(weeks,1):.1f}/wk) win {100*w/n:.1f}% avgR {np.mean([x['r'] for x in tr]):+.3f} medR {np.median([x['r'] for x in tr]):+.2f} avg {np.mean([x['ret'] for x in tr]):+.2f}% "
             f"+1%-before-stop {100*np.mean([x['mfe1'] for x in tr]):.0f}% stop dist {np.median([x['risk_pct'] for x in tr]):.2f}%")
 
 
@@ -10148,7 +10148,8 @@ def print_tf_compare(limit=None):
                 sym=t.replace("-",".")
                 got=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/bars",{"symbols":sym,"timeframe":"30Min","start":"2017-06-01T00:00:00Z","adjustment":"all","feed":ALPACA_STOCK_FEED,"limit":10000},pages=12) or {}
                 a=got.get(sym) or []
-                if len(a)<3000: P(f"[tf skip] {t} {len(a)} bars"); continue
+                if done<6 or len(a)<3000: P(f"[tf data] {t} {len(a)} bars {str(a[0]['t'])[:10] if a else '-'} → {str(a[-1]['t'])[:10] if a else '-'}")
+                if len(a)<3000: continue
                 idx=pd.DatetimeIndex([pd.Timestamp(x["t"]).tz_convert("America/New_York").tz_localize(None) for x in a])
                 b=pd.DataFrame({"o":[float(x["o"]) for x in a],"h":[float(x["h"]) for x in a],"l":[float(x["l"]) for x in a],"c":[float(x["c"]) for x in a],"v":[float(x.get("v") or 0) for x in a]},index=idx)
                 mm=b.index.hour*60+b.index.minute; b=b[(mm>=570)&(mm<960)]
