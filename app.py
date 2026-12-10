@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.47"
+APP_VERSION = "38.48"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -5473,6 +5473,7 @@ def trial_payload():
     try:
         for x in _kv_get("pe-cont-log",[]) or []:
             if x.get("watch") or (x.get("kind") or ("continuation" if x.get("side","C")=="C" else "mirror put"))!="continuation": continue
+            if (x.get("contract") or {}).get("over_budget"): continue   # v38.48: nothing buyable under the budget
             d=str(x.get("date") or x.get("asof") or "")[:10]
             if d<TRIAL_START: continue
             oc=x.get("outcome") or {}
@@ -9810,8 +9811,20 @@ def _pe_cont_contract(t, spot, today, side="C"):
     cand=[r for r in fri if r["expiration"]==exp and .15<=r["delta"]<=.45]
     if not cand: return None
     r=min(cand,key=lambda x:abs(x["delta"]-.30))
+    # v38.48 (user 12/10 "Yes make the change"): over-budget names. Backtest v38.47 [pexB]: when the ~0.30-delta
+    # call costs more than the budget, the highest-delta call under the budget (median ~0.17 delta) won 76%,
+    # +31.7% per trade after costs (n 38, 2024-26). Live: take it only if its spread is <= 10% of the mid.
+    extra={}
+    if side=="C":
+        bud=board_budget(_kv_get("nightly-hints",{}) or {})
+        if r["mid"]*100>bud:
+            extra={"budget":bud,"full_pick":{"strike":r["strike"],"delta":round(r["delta"],2),"cost":round(r["mid"]*100)}}
+            cb=[x for x in fri if x["expiration"]==exp and x["delta"]>=.10 and x["mid"]*100<=bud
+                and (x.get("spread_pct") is None or x["spread_pct"]<=10)]
+            if cb: r=max(cb,key=lambda x:x["delta"]); extra["budget_pick"]=True
+            else: extra["over_budget"]=True
     exit_by=str((pd.Timestamp(exp)-pd.offsets.BDay(1)).date())
-    return {"symbol":r["symbol"],"side":side,"expiration":exp,"strike":r["strike"],"delta":round(r["delta"],2),"bid":r.get("bid"),"ask":r.get("ask"),
+    return {**extra,"symbol":r["symbol"],"side":side,"expiration":exp,"strike":r["strike"],"delta":round(r["delta"],2),"bid":r.get("bid"),"ask":r.get("ask"),
             "mid":round(r["mid"],2),"cost":round(r["mid"]*100),"spread_pct":round(r["spread_pct"],1) if r.get("spread_pct") is not None else None,
             "base_hit_at":round(r["mid"]*1.30,2),"exit_by":exit_by}
 
@@ -9893,7 +9906,7 @@ def pe_cont_scan(force=False):
                 log.append({"date":r["date"],"ticker":r["ticker"],"side":r.get("side","C"),"kind":r.get("kind"),"watch":bool(r.get("watch")),"symbol":k["symbol"],"fill":k["mid"],"exit_by":k["exit_by"],"strike":k["strike"],"expiration":k["expiration"],"outcome":None})
         _kv_put("pe-cont-log",log[-300:])
         P(f"[pe-late] {out['asof']} · {len(syms)} recent reporters · {len(rows)} setups · "+(" | ".join(
-            f"{r['ticker']}{' (WATCH put)' if r.get('watch') else ''} {r['move_pct']:+.1f}% · {((r.get('contract') or {}).get('expiration') or '')[5:]} ${(r.get('contract') or {}).get('strike')}{r.get('side','C')} ≈ ${(r.get('contract') or {}).get('mid')} (Δ {(r.get('contract') or {}).get('delta')}, spread {(r.get('contract') or {}).get('spread_pct')}%) · half at ${(r.get('contract') or {}).get('base_hit_at')} · out by {(r.get('contract') or {}).get('exit_by')}" for r in rows) or "none"))
+            f"{r['ticker']}{' (WATCH put)' if r.get('watch') else ''}{' (UNDER-BUDGET CALL)' if (r.get('contract') or {}).get('budget_pick') else ''}{' (OVER BUDGET, skip)' if (r.get('contract') or {}).get('over_budget') else ''} {r['move_pct']:+.1f}% · {((r.get('contract') or {}).get('expiration') or '')[5:]} ${(r.get('contract') or {}).get('strike')}{r.get('side','C')} ≈ ${(r.get('contract') or {}).get('mid')} (Δ {(r.get('contract') or {}).get('delta')}, spread {(r.get('contract') or {}).get('spread_pct')}%) · half at ${(r.get('contract') or {}).get('base_hit_at')} · out by {(r.get('contract') or {}).get('exit_by')}" for r in rows) or "none"))
         P("[pe-late checked] "+" | ".join(checked[:25]))
         return out
     except Exception as e:
@@ -13778,7 +13791,9 @@ body.v32 [hidden]{display:none!important}.v32LogForm input{width:72px;min-height
   var contract=k.symbol?'<b class="v32Num">'+esc(k.expiration)+' $'+esc(k.strike)+'C (weekly)</b><span class="v32Num" style="color:#8B97A6">≈ '+usd(k.mid)+' ('+usd(k.cost,0)+') · Δ '+esc(k.delta)+(k.spread_pct!=null?' · spread '+esc(k.spread_pct)+'%':'')+'</span>'+
     '<div class="v352Order"><div class="v352Head">Plan (premium)</div><div>Buy limit near the mid ≈ '+usd(k.mid)+' before the close today (2:00–2:45 pm CT)</div>'+
     '<div class="v352Exits"><div>Sell <b>half</b> at '+usd(k.base_hit_at)+' (+30% of your fill)</div><div>Runner: stop at your fill price, out by '+esc(k.exit_by)+' (day before expiration)</div></div>'+
-    '<div class="v352Note">Check the real bid/ask in Webull; skip if it is wider than ~6%</div></div>'
+    '<div class="v352Note">Check the real bid/ask in Webull; skip if it is wider than ~6%</div>'+
+    (k.budget_pick&&k.full_pick?'<div class="v352Note" style="color:#F2B84B">Cheaper call under your $'+esc(k.budget)+' budget. The usual ~0.30-delta call ($'+esc(k.full_pick.strike)+', '+usd(k.full_pick.cost,0)+') is over budget; in the backtest this swap won 76%, about +32% per trade after costs. Spread must be under ~10%.</div>':'')+
+    (k.over_budget?'<div class="v352Note" style="color:#FF8A78">Over your $'+esc(k.budget)+' budget and no call under it with a tight spread: skip (not counted in the trial).</div>':'')+'</div>'
     :'<b>Contract</b><span class="v32Muted">'+(k.error?'unavailable':'no ~0.30-delta weekly found')+'</span>';
   return '<article class="v32Card" style="--edge:#3DD68C;margin-bottom:12px">'+
    '<div><div><span class="v32Tick v32Num">'+esc(z.ticker)+'</span><span class="v32Dir long">CALL</span></div>'+
