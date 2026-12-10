@@ -1,3 +1,9 @@
+v38.48 (2026-12-10) - post-earnings lane: under-budget call (user: "Yes make the change!")
+- When the ~0.30-delta weekly call costs more than MAX_CONTRACT, the 2:00 pm scan picks the highest-delta call
+  under the budget (delta >= 0.10, spread <= 10% of mid), same expiry. Backtest [pexB]: 76% win, +31.7% net (n 38).
+- Card note (yellow) shows the swap; red "skip" note when nothing fits. Log tag (UNDER-BUDGET CALL) / (OVER BUDGET, skip).
+- Trial scorecard ignores post-earnings setups with nothing buyable under the budget.
+
 v38.47 (2026-12-10) - catalyst trader upgrades (user: "Do 1,2,3")
 - Post-earnings 2:00 pm scan checks every recent reporter (cap 450), not the top 80 by market cap.
 - peexec backtest adds [pexB] lines: when the ~0.30-delta call is over MAX_CONTRACT, the highest-delta call under
