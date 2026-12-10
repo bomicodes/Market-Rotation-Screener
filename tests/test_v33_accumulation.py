@@ -888,3 +888,22 @@ def test_tf_rotation_trades_runs_and_is_sane():
             tr=tf_rotation_trades(b,sec,spy,[],tf,m)
             for x in tr:
                 assert -1.6<=x["r"]<=2.01 and x["fill_t"]<=x["exit_t"]
+
+
+# ---- v38.47: catalyst watch ----
+def test_day1_label():
+    from app import _day1_label
+    assert _day1_label("2026-12-10","afterhours")[0]=="2026-12-11"
+    assert _day1_label("2026-12-11","afterhours")[0]=="2026-12-14"   # Friday AMC -> Monday
+    assert _day1_label("2026-12-10","premarket")[0]=="2026-12-10"
+
+def test_catalyst_watch_rows_filters_and_tags():
+    from app import catalyst_watch_rows
+    up={"AAA":{"date":"2026-12-11","time":"afterhours"},"THIN":{"date":"2026-12-11","time":None},"CHEAP":{"date":"2026-12-12","time":"premarket"}}
+    rising=[100+i*0.5 for i in range(60)]; flat=[100.0]*60
+    closes={"AAA":rising,"THIN":rising,"CHEAP":[5.0]*60}
+    vols={"AAA":[1e6]*60,"THIN":[1e3]*60,"CHEAP":[1e8]*60}
+    sec={"XLK":[100+i*0.3 for i in range(60)]}; spy=flat
+    rows=catalyst_watch_rows(up,closes,vols,{"AAA":"XLK"},sec,spy)
+    assert [r["ticker"] for r in rows]==["AAA"]
+    r=rows[0]; assert r["day1"]=="2026-12-14" and r["sector_rotating_in"] is True and r["role"]=="leader"

@@ -1,3 +1,11 @@
+v38.47 (2026-12-10) - catalyst trader upgrades (user: "Do 1,2,3")
+- Post-earnings 2:00 pm scan checks every recent reporter (cap 450), not the top 80 by market cap.
+- peexec backtest adds [pexB] lines: when the ~0.30-delta call is over MAX_CONTRACT, the highest-delta call under
+  the budget (delta >= 0.10) at the same 3:30 ET entry; plus the "everything you could buy" result by year.
+- Catalyst watch: earnings in the next 10 sessions for liquid names (>= $10, $20M/day), day-1 date, sector,
+  sector rotating in, leader/laggard tag. Nightly stage "catalyst watch" -> KV catalyst-watch, /api/catalyst-watch,
+  Tonight panel, digest [digest catalysts]. Planning only, no new signal.
+
 v38.43 (2026-12-08) - trigger timeframe test (log only)
 - /api/backtest/tf/print (workflow kind=tf, tf_small = 10 names): daily rotation filter, STRAT trigger on 1D / 4h / 2h
   candles, identical 30-min fills and exits (2-session buy-stop, 0.5% skip, cancel on stop, half +0.5R then BE, 2R,

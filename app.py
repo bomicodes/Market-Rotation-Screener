@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.46"
+APP_VERSION = "38.47"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -9537,7 +9537,7 @@ def print_pe_exec(side="C"):
                     for exd in (ex,ex-pd.Timedelta(days=1)):
                         inc1,inc2=_strike_inc(c1); ks=set()
                         for inc in (inc1,inc2):
-                            for m in np.arange(1.0,1.121,0.01): ks.add(round(np.round(c1*(m if side=="C" else 2-m)/inc)*inc,2))
+                            for m in np.arange(1.0,1.251 if side=="C" else 1.121,0.01): ks.add(round(np.round(c1*(m if side=="C" else 2-m)/inc)*inc,2))
                         got=fetch(sorted({_occ(t,exd,K,side) for K in ks}),d1-pd.Timedelta(days=1),exd+pd.Timedelta(days=1))
                         if got: exb=str((exd-pd.Timedelta(days=1)).date()); T=max(1,(exd-d1).days)/365.0; break
                     if not got: miss["no_chain"]+=1; continue
@@ -9551,6 +9551,14 @@ def print_pe_exec(side="C"):
                     if not legs: miss["no_chain"]+=1; continue
                     L=min(legs,key=lambda x:abs(x[3]-.30))
                     if abs(L[3]-.30)>.12: miss["no_chain"]+=1; continue
+                    # v38.47: what the user can buy. If the ~0.30-delta call costs more than the budget, take the
+                    # highest-delta call that fits (delta >= 0.10). Priced at the day-1 close.
+                    BUD=float(os.environ.get("MAX_CONTRACT") or 200)
+                    over=L[2]*100>BUD
+                    if over:
+                        cb=[x for x in legs if x[2]*100<=BUD and x[3]>=0.10]
+                        Lb=max(cb,key=lambda x:x[3]) if cb else None
+                    else: Lb=L
                     daily=got.get(L[0]) or []
                     s30=_rth(_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/{t}/bars",
                         {"timeframe":"30Min","start":d1.strftime("%Y-%m-%dT00:00:00Z"),"end":(d2+pd.Timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z"),"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":1000,"sort":"asc"},pages=1))
@@ -9565,6 +9573,14 @@ def print_pe_exec(side="C"):
                         okA=(px_>S0 and lo_>ph*1.005 and (px_-lo_)/max(hi_-lo_,1e-9)<.75) if side=="C" else (px_<S0 and hi_<pl*0.995 and (hi_-px_)/max(hi_-lo_,1e-9)<.75)
                         if okA:
                             out["A330"]=run(oa[5],oa[0],o30,daily,exb)
+                            if side=="C" and Lb is not None:
+                                if Lb is L: out["A330b"]=out["A330"]
+                                else:
+                                    try:
+                                        o30b=_rth(fetch([Lb[0]],d1,d2+pd.Timedelta(days=1),"30Min").get(Lb[0]) or [])
+                                        oab=bar_at(o30b,d1.date(),15,30)
+                                        if oab: out["A330b"]=run(oab[5],oab[0],o30b,got.get(Lb[0]) or [],exb)
+                                    except Exception: pass
                     # O2 and L2 (setup known at the day-1 close)
                     if setup:
                         oo=bar_at(o30,d2.date(),9,30)
@@ -9578,7 +9594,7 @@ def print_pe_exec(side="C"):
                     if sb2 and ob2 and ((sb2[1]>c1) if side=="C" else (sb2[1]<c1)):
                         out["B330"]=run(ob2[5],ob2[0],o30,daily,exb)
                         if setup: out["B330s"]=out["B330"]
-                    recs.append({"t":t,"d":d1,"setup":setup,"out":out,"year":d1.year})
+                    recs.append({"t":t,"d":d1,"setup":setup,"out":out,"year":d1.year,"over":over,"bdelta":(round(Lb[3],2) if Lb else None),"cost30":round(L[2]*100)})
             except Exception as e:
                 miss["err"]+=1; P(f"[pex{side}] {t} error {e!r}"[:160])
         P(f"[pex{side}] {len(recs)} day-1 reports with a priced call · setups (held above the prior high, closed off the high) {sum(r['setup'] for r in recs)} · skipped no chain {miss['no_chain']}, errors {miss['err']}")
@@ -9595,11 +9611,132 @@ def print_pe_exec(side="C"):
                 P(f"[pex{side} year] {lab[k]} {y}: {summ(k,[r for r in recs if r['year']==y])}")
         sr=[r for r in recs if r["setup"]]
         if sr: P(f"[pex{side}] day-2 limit at the day-1 closing premium filled on {100*np.mean([r['out'].get('L2fill',False) for r in sr]):.0f}% of setups")
+        if side=="C":
+            # v38.47 budget test: the late-day entry (A330) with the ~0.30-delta call vs the best call under the budget
+            a=[r for r in recs if r["out"].get("A330") is not None]
+            ov=[r for r in a if r.get("over")]; un=[r for r in a if not r.get("over")]
+            P(f"[pexB] late-day setups {len(a)} · 0.30-delta call over ${int(float(os.environ.get('MAX_CONTRACT') or 200))}: {len(ov)} (median cost ${int(np.median([r['cost30'] for r in ov])) if ov else 0})")
+            P(f"[pexB] fits the budget (0.30-delta): {summ('A330',un)}")
+            P(f"[pexB] over budget, 0.30-delta (can't buy): {summ('A330',ov)}")
+            P(f"[pexB] over budget, cheaper call under budget: {summ('A330b',ov)} · median delta {np.median([r['bdelta'] for r in ov if r.get('bdelta') is not None]) if ov else None}")
+            P(f"[pexB] everything you could buy (0.30-delta if it fits, else the cheaper call): {summ('A330b',a)}")
+            for y in sorted({r['year'] for r in a}):
+                P(f"[pexB year] {y} budget rule: {summ('A330b',[r for r in a if r['year']==y])} · over-budget names only: {summ('A330b',[r for r in ov if r['year']==y])}")
         P(f"[pex{side}] done")
     except Exception as e:
         P(f"[pex error] {e!r}")
     finally:
         PEX_STATE["running"]=False
+
+
+# ---------------------------------------------------------------------------
+# v38.47 CATALYST WATCH (user 12/10: "I'm a catalyst trader"). Earnings in the next 10 sessions for
+# liquid names, so the user knows which day-1s to watch at the 2:00 pm post-earnings scan. Planning
+# only: no new signal. Tagged with the sector and whether that sector is rotating in (the rotation
+# lane's rule: sector/SPY RS above its 20-day average and above its value 10 sessions ago), and the
+# stock's 20-day return vs its sector. Built nightly -> KV catalyst-watch; digest [digest catalysts].
+# ---------------------------------------------------------------------------
+def upcoming_earnings(days=10, now=None):
+    now=pd.Timestamp((now or _et_now()).date())
+    bd=list(pd.bdate_range(start=now+pd.Timedelta(days=1),periods=days))
+    out={}
+    if FINNHUB_API_KEY:
+        try: out.update(cached(f"finnhub-cal-up:{bd[0].date()}:{bd[-1].date()}",lambda:finnhub_earnings_calendar(bd[0],bd[-1]),ttl=3*3600) or {})
+        except Exception: pass
+    for d in bd:
+        try:
+            m=cached(f"nasdaq-calendar:{d.date()}",lambda d=d:nasdaq_calendar_for_day(d),ttl=3*3600) or {}
+            for t,meta in m.items(): out[t]={**meta,**{k:v for k,v in (out.get(t) or {}).items() if v}}
+        except Exception: pass
+    keep={x.normalize() for x in bd}
+    return {t:m for t,m in out.items() if m.get("date") is not None and pd.Timestamp(m["date"]).normalize() in keep}
+
+
+def _day1_label(date, rtime):
+    d=pd.Timestamp(date).normalize(); tm=str(rtime or "").lower()
+    if "after" in tm or tm in ("amc","postmarket","post-market"): return str((d+pd.offsets.BDay(1)).date()),"after the close"
+    if "pre" in tm or "before" in tm or tm=="bmo": return str(d.date()),"before the open"
+    return str(d.date()),"time not given (day 1 is the report day or the next session)"
+
+
+def catalyst_watch_rows(upcoming, closes, vols, sector_of, sector_closes, spy_close, min_px=10.0, min_dollar=20e6):
+    """Pure. upcoming: {t:{date,time,...}}; closes/vols: {t: list of daily closes/volumes, oldest first};
+    sector_of: {t: ETF}; sector_closes: {ETF: list}; spy_close: list. Returns liquid rows sorted by date."""
+    rot={}
+    for e,sc in (sector_closes or {}).items():
+        try:
+            n=min(len(sc),len(spy_close))
+            r=pd.Series(sc[-n:])/pd.Series(spy_close[-n:])
+            rot[e]=bool(n>=30 and r.iloc[-1]>r.tail(20).mean() and r.iloc[-1]>r.iloc[-11])
+        except Exception: rot[e]=None
+    rows=[]
+    for t,m in (upcoming or {}).items():
+        c=closes.get(t); v=vols.get(t)
+        if not c or not v or len(c)<25: continue
+        px=float(c[-1]); dv=float(np.mean([a*b for a,b in zip(c[-20:],v[-20:])]))
+        if px<min_px or dv<min_dollar: continue
+        e=sector_of.get(t); sc=sector_closes.get(e) if e else None
+        r20=(c[-1]/c[-21]-1)*100
+        vs=None
+        if sc and len(sc)>=21: vs=round(r20-(sc[-1]/sc[-21]-1)*100,1)
+        above50=(px>float(np.mean(c[-50:]))) if len(c)>=50 else None
+        d1,when=_day1_label(m.get("date"),m.get("time"))
+        role=None
+        if vs is not None and above50:
+            role="leader" if vs>0 else ("laggard" if vs<=-2 else None)
+        rows.append({"ticker":t,"report":str(pd.Timestamp(m["date"]).date()),"when":when,"day1":d1,"price":round(px,2),"dollar_vol_m":round(dv/1e6),
+                     "sector":e,"sector_rotating_in":rot.get(e) if e else None,"vs_sector_20d":vs,"above_50d":above50,"role":role,"name":m.get("name")})
+    rows.sort(key=lambda x:(x["day1"],not x.get("sector_rotating_in"),-(x["dollar_vol_m"] or 0)))
+    return rows
+
+
+def catalyst_watch_build():
+    up=upcoming_earnings(10)
+    active=_active_alpaca_us_equity_symbols()
+    syms=sorted(t for t in up if active is None or t in active)
+    sector_of={}
+    for etf in SECTORS:
+        try:
+            (holdings,_src),_,_=cached_refresh_safe(f"holdings:{etf}",lambda etf=etf:get_fund_holdings(etf),ttl=3600)
+            for hd in apply_sector_supplements(etf,holdings)[:60]: sector_of.setdefault(hd["ticker"],etf)
+        except Exception: pass
+    allsyms=syms+list(SECTORS)+["SPY"]
+    amap={s_:s_.replace("-",".").replace("/",".") for s_ in allsyms}; back={v:k for k,v in amap.items()}
+    closes={}; vols={}
+    start=(pd.Timestamp.now(tz="UTC")-pd.Timedelta(days=110)).strftime("%Y-%m-%dT00:00:00Z")
+    for j in range(0,len(allsyms),50):
+        grp=[amap[x] for x in allsyms[j:j+50]]
+        try: got=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/bars",{"symbols":",".join(grp),"timeframe":"1Day","start":start,"adjustment":"split","feed":ALPACA_STOCK_FEED,"limit":10000},pages=6) or {}
+        except Exception:
+            got={}
+            for s1 in grp:
+                try: got.update(_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/bars",{"symbols":s1,"timeframe":"1Day","start":start,"adjustment":"split","feed":ALPACA_STOCK_FEED,"limit":10000},pages=2) or {})
+                except Exception: pass
+        for k,arr in got.items():
+            k=back.get(k,k); closes[k]=[float(b["c"]) for b in arr]; vols[k]=[float(b.get("v") or 0) for b in arr]
+    rows=catalyst_watch_rows({t:up[t] for t in syms},closes,vols,sector_of,{e:closes.get(e) for e in SECTORS if closes.get(e)},closes.get("SPY") or [])
+    out={"asof":_et_now().strftime("%Y-%m-%d %H:%M ET"),"rows":rows,"reporters":len(up)}
+    _kv_put("catalyst-watch",out)
+    return out
+
+
+@app.get("/api/catalyst-watch")
+def api_catalyst_watch():
+    try:
+        pl=_kv_get("catalyst-watch",{}) or {}
+        if request.args.get("refresh")=="1" or not pl.get("rows"): pl=catalyst_watch_build()
+        return jsonify({"ok":True,**pl})
+    except Exception as e: return jsonify({"ok":False,"error":str(e)}),500
+
+
+def catalyst_watch_lines(pl):
+    rows=(pl or {}).get("rows") or []
+    if not rows: return [f"[digest catalysts] no liquid reporters in the next 10 sessions ({(pl or {}).get('reporters',0)} on the calendar)"]
+    def f(x): return f"{x['ticker']} day1 {x['day1'][5:]} ({'AMC' if 'after' in x['when'] else ('BMO' if 'before' in x['when'] else '?')}) ${x['price']}{' · '+x['sector'] if x.get('sector') else ''}{' rotating in' if x.get('sector_rotating_in') else ''}{' · '+x['role'] if x.get('role') else ''}"
+    hot=[x for x in rows if x.get("sector_rotating_in")]
+    out=[f"[digest catalysts] {len(rows)} liquid reporters in the next 10 sessions · {len(hot)} in sectors rotating in"]
+    for k in range(0,min(len(rows),40),10): out.append(f"[digest catalysts {k//10+1}] "+" | ".join(f(x) for x in rows[k:k+10]))
+    return out
 
 
 @app.get("/api/backtest/peexec/print")
@@ -9688,7 +9825,9 @@ def pe_cont_scan(force=False):
         recent,_=discover_recent_earnings(None,2)
         active=_active_alpaca_us_equity_symbols()
         syms=[s for s in recent if (active is None or s in active) and str((recent[s] or {}).get("date",""))[:10]>=str((today-pd.Timedelta(days=5)).date())]
-        syms.sort(key=lambda s:_mcap_value((recent.get(s) or {}).get("market_cap")),reverse=True); syms=syms[:80]
+        # v38.47 (user 12/10): every recent reporter, not just the top 80 by market cap (Macy's was missed 12/2).
+        # The price >= $10 / $20M a day check below still removes thin names. Hard cap 450 for the scan window.
+        syms.sort(key=lambda s:_mcap_value((recent.get(s) or {}).get("market_cap")),reverse=True); syms=syms[:450]
         # v38.40: class shares (BF-B) broke the batch request on 12/3; Alpaca uses a dot (BF.B).
         amap={s:s.replace("-",".").replace("/",".") for s in syms}
         end=(pd.Timestamp.now(tz="UTC")-pd.Timedelta(minutes=16)).isoformat().replace("+00:00","Z")
@@ -11336,6 +11475,8 @@ def build_digest(kind="nightly"):
         out.append(f"[digest pe-cont] last scan {pl.get('asof')} setups {len(pl.get('rows') or [])} · calls closed {pr['closed']} won {pr['wins']} avg {pr['avg_pct']}% · watch puts closed {pr['puts_watch']['closed']} won {pr['puts_watch']['wins']} avg {pr['puts_watch']['avg_pct']}% · watch bounces closed {pr['bounce_watch']['closed']} won {pr['bounce_watch']['wins']} avg {pr['bounce_watch']['avg_pct']}% · "+" | ".join(
             f"{x['ticker']} {x['date'][5:]} ${x['strike']}{x.get('side','C')}{'(watch)' if x.get('watch') else ''} fill {x['fill']} → {(x.get('outcome') or {}).get('status','pending')} {(x.get('outcome') or {}).get('pct')}" for x in pr["recent"][:8]))
     except Exception: pass
+    try: out+=catalyst_watch_lines(_kv_get("catalyst-watch",{}) or {})
+    except Exception: pass
     sr=get("/api/strangle-record")
     out.append(f"[digest strangles] closed {sr.get('closed')} won {sr.get('wins')} avg {sr.get('avg_pct')}% tp {sr.get('tp_hits')} · by follow-through {json.dumps((sr.get('by') or {}).get('follow_through') or {})} · "+" | ".join(
         f"{x.get('ticker')} {str(x.get('trade_date'))[5:]} {x.get('tenor')} ${(x.get('put') or {}).get('strike')}P/${(x.get('call') or {}).get('strike')}C ft {x.get('follow_through')} → {(x.get('outcome') or {}).get('status')} {(x.get('outcome') or {}).get('pct')}" for x in (sr.get("recent") or [])[:10]))
@@ -11584,6 +11725,9 @@ def nightly_run():
         st["stage"]="pe continuation"
         try: st["counts"]["pe_cont_graded"]=pe_cont_update()
         except Exception as e: st["errors"].append(f"pe continuation: {e}")
+        st["stage"]="catalyst watch"
+        try: st["counts"]["catalyst_watch"]=len((catalyst_watch_build() or {}).get("rows") or [])
+        except Exception as e: st["errors"].append(f"catalyst watch: {e}")
         st["stage"]="strangles"
         try:
             st["counts"]["strangles_graded"]=update_strangle_outcomes()
@@ -13582,6 +13726,7 @@ body.v32 [hidden]{display:none!important}.v32LogForm input{width:72px;min-height
     </div>
     <section class="v32Panel v38RotWrap" id="v38Trial"><div class="v32PanelHead"><h2>20-trade trial · two tested lanes</h2><span id="v38TrialSub" class="v32Muted">Loading…</span></div><div id="v38TrialBody"></div></section>
     <section class="v32Panel v38RotWrap" id="v38Pec"><div class="v32PanelHead"><h2>Post-earnings continuation · scan 2:00 pm CT</h2><span id="v38PecSub" class="v32Muted">Loading…</span></div><div id="v38PecCards"></div></section>
+    <section class="v32Panel v38RotWrap" id="v38Cat"><div class="v32PanelHead"><h2>Catalyst watch · earnings next 2 weeks</h2><span id="v38CatSub" class="v32Muted">Loading…</span></div><div id="v38CatBody"></div></section>
 <script>
 (function(){
  function esc(x){return String(x==null?"":x).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
@@ -19501,6 +19646,35 @@ setTimeout(async()=>{try{await window.__v349Gate;v37LoadCatalysts()}catch(e){}},
  }
  function go(){try{strip()}catch(e){}trial()}
  if(document.readyState==="complete")go();else window.addEventListener("load",go);
+})();
+</script>
+
+<script>
+/* v38.47: catalyst watch (planning list for the 2:00 pm post-earnings scan) */
+(function(){
+ function esc(x){return String(x==null?"":x).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+ function day(d){try{var x=new Date(d+"T12:00:00");return x.toLocaleDateString(undefined,{weekday:"short",month:"short",day:"numeric"})}catch(e){return d}}
+ function load(){
+  var sub=document.getElementById('v38CatSub'), host=document.getElementById('v38CatBody'); if(!host)return;
+  fetch('/api/catalyst-watch').then(function(r){return r.json()}).then(function(j){
+   if(!j||!j.ok){sub.textContent='unavailable';return}
+   var rows=j.rows||[]; var hot=rows.filter(function(x){return x.sector_rotating_in});
+   sub.textContent=rows.length+' liquid reporters · '+hot.length+' in sectors rotating in';
+   if(!rows.length){host.innerHTML='<div class="v32Muted">No liquid reporters in the next 10 sessions.</div>';return}
+   var by={}; rows.forEach(function(x){(by[x.day1]=by[x.day1]||[]).push(x)});
+   var html='<div class="v32Muted" style="font-size:12.5px;margin-bottom:8px">Day 1 = the session the 2:00 pm scan checks. Green = its sector is rotating in. Planning only: the scan decides.</div>';
+   Object.keys(by).sort().forEach(function(d){
+    html+='<div style="margin:8px 0 4px;font-weight:700;color:#E6EDF3">Day 1 · '+esc(day(d))+'</div><div style="display:flex;flex-wrap:wrap;gap:6px">'+
+     by[d].slice(0,24).map(function(x){
+      var col=x.sector_rotating_in?'#3DD68C':'#8B97A6', bg=x.sector_rotating_in?'#10261C':'#1A2330';
+      var tip=(x.name||'')+' · reports '+x.report+' '+x.when+(x.vs_sector_20d!=null?' · '+(x.vs_sector_20d>0?'+':'')+x.vs_sector_20d+'% vs sector (20d)':'')+(x.above_50d?' · above 50-day':'');
+      return '<span title="'+esc(tip)+'" style="font-size:12.5px;padding:3px 8px;border-radius:999px;color:'+col+';background:'+bg+'"><b>'+esc(x.ticker)+'</b> $'+esc(x.price)+(x.sector?' · '+esc(x.sector):'')+(x.role?' · '+esc(x.role):'')+(/after/.test(x.when)?' · AMC':(/before/.test(x.when)?' · BMO':''))+'</span>'}).join('')+
+     (by[d].length>24?'<span class="v32Muted" style="font-size:12px">+'+(by[d].length-24)+' more</span>':'')+'</div>';
+   });
+   host.innerHTML=html;
+  }).catch(function(){sub.textContent='unavailable'});
+ }
+ if(document.readyState==="complete")load();else window.addEventListener("load",load);
 })();
 </script>
 
