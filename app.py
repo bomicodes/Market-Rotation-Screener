@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.48"
+APP_VERSION = "38.49"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -4438,7 +4438,7 @@ def auth_required():
 def protect_app():
     # v29: the nightly trigger/status endpoints are public but self-limiting
     # (one run per market close, no data returned beyond run status).
-    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print", "/api/pe-cont/print", "/api/backtest/pestr/print", "/api/backtest/freq/print", "/api/backtest/ivrun/print", "/api/backtest/pcrush/print", "/api/backtest/tks/print", "/api/backtest/tf/print") or request.path.startswith("/static/"):
+    if request.path in ("/health", "/login", "/api/nightly/run", "/api/nightly/status", "/api/digest/print", "/api/backtest/rotation/print", "/api/backtest/options/print", "/api/backtest/events/print", "/api/backtest/pe/print", "/api/backtest/pereal/print", "/api/backtest/pedir/print", "/api/backtest/pepull/print", "/api/backtest/peexec/print", "/api/pe-cont/print", "/api/backtest/pestr/print", "/api/backtest/freq/print", "/api/backtest/ivrun/print", "/api/backtest/pcrush/print", "/api/backtest/tks/print", "/api/backtest/tf/print", "/api/backtest/puts/print") or request.path.startswith("/static/"):
         return None
     if auth_required():
         if request.path.startswith("/api/"):
@@ -10337,6 +10337,205 @@ def api_backtest_tf_print():
     try: lim=int(request.args.get("limit") or 0) or None
     except Exception: lim=None
     threading.Thread(target=print_tf_compare,args=(lim,),daemon=True,name="bt-tf").start()
+    return jsonify({"ok":True,"queued":True})
+
+
+# ---------------------------------------------------------------------------
+# v38.49 PUT TEST (user 12/10: "How come this doesn't find puts" -> "Yes").
+# Mirror of the rotation rule, scored mainly in a Risk-Off tape (SPY below its 50-day AND VIX > 20).
+# Daily, completed bars. Sector rotating OUT (sector/SPY RS below its 20-day average and below its
+# value 10 sessions ago); weak stock (RS below its 20-day average, below the 50-day, below the week's
+# open). STRAT: 2D-1 (inside bar after a 2D) or failed 2U (2U that closes in the bottom half, below
+# the 20-day). Sell-stop under the signal low, good for 2 sessions, skip if it opens >0.5% below,
+# cancelled if the signal high trades first; stop = signal high. Stock exits: half at +0.5R then
+# break-even, rest at 2R, 15 sessions, out the session before earnings. Options (2024-03+): weekly
+# put ~3% OTM (first Friday 7+ days out), bought at the 30-min bar where the stock trips the trigger
+# (bar VWAP); exits on 30-min option bars: all out +30% / half +30% + break-even runner; stock stop
+# on a 30-min close above the signal high; out the day before expiry. Log [put ...].
+# ---------------------------------------------------------------------------
+PUT_STATE={"running":False,"last":0.0}
+
+
+def put_rotation_trades(df, sec, spy, vix, earnings=(), start="2018-03-01", max_hold=15):
+    """Pure. df: daily OHLC (Open/High/Low/Close, date index); sec/spy/vix: daily close Series.
+    Returns trade dicts {sig,fill_d,fill,stop,risk,r,riskoff,vix,exit_d,cap_d}."""
+    if df is None or len(df)<120: return []
+    d=df[["Open","High","Low","Close"]].astype(float).copy()
+    d.index=pd.DatetimeIndex(d.index).tz_localize(None).normalize() if getattr(d.index,"tz",None) is not None else pd.DatetimeIndex(d.index).normalize()
+    S=sec.reindex(d.index).ffill(); P=spy.reindex(d.index).ffill(); V=vix.reindex(d.index).ffill()
+    o=d["Open"].values; h=d["High"].values; l=d["Low"].values; c=d["Close"]; cv=c.values
+    sma20=c.rolling(20).mean().values; sma50=c.rolling(50).mean().values
+    rs=c/S; rs20=rs.rolling(20).mean(); rsec=S/P; rsec20=rsec.rolling(20).mean()
+    wk=np.array([t.isocalendar()[0]*100+t.isocalendar()[1] for t in d.index])
+    wko=d["Open"].groupby(wk).transform("first").values
+    rot_out=((rsec<rsec20)&(rsec<rsec.shift(10))).values
+    weak=((rs<rs20).values)&(cv<sma50)&(cv<wko)
+    spy50=P.rolling(50).mean().values
+    riskoff=(P.values<spy50)&(V.values>20)
+    dates=list(d.index); n=len(dates)
+    E=sorted(pd.Timestamp(x).normalize() for x in (earnings or []))
+    st=pd.Timestamp(start); out=[]; busy=-1; i=2
+    while i<n-1:
+        if dates[i]<st or i<=busy or i<60: i+=1; continue
+        t0=_strat_type(h[i],l[i],h[i-1],l[i-1]); t1=_strat_type(h[i-1],l[i-1],h[i-2],l[i-2]); rng=h[i]-l[i]
+        sig=bool(rot_out[i] and weak[i]) and ((t0=="1" and t1=="2D") or (t0=="2U" and rng>0 and cv[i]<=l[i]+.5*rng and cv[i]<sma20[i]))
+        if not sig: i+=1; continue
+        trig=l[i]-.01; stop=h[i]; risk=stop-trig
+        if risk<=trig*0.003: i+=1; continue
+        fill=None; same=False; j=i+1
+        while j<=min(n-1,i+2):
+            if o[j]<trig*0.995: fill="skip"; break
+            if o[j]<=trig: fill=o[j]; same=h[j]>=stop; break                 # gap fill; a rally to the stop that day = loss
+            if l[j]<=trig and h[j]>=stop:                                     # both on one bar: TradingView path (open -> nearer extreme first)
+                if (h[j]-o[j])<(o[j]-l[j]): break                             # high first: stop traded before the trigger -> cancelled
+                fill=trig; same=True; break                                   # low first, then the rally to the stop -> loss
+            if h[j]>=stop: break                                              # stop traded first: cancelled
+            if l[j]<=trig: fill=trig; break
+            j+=1
+        if fill in (None,"skip"): i+=1; continue
+        cap=min(n-1,j+max_hold-1)
+        nxt=[e for e in E if e>=dates[j]]
+        if nxt:
+            ei=int(np.searchsorted(np.array(dates,dtype="datetime64[ns]"),np.datetime64(nxt[0])))
+            if ei-1<=j: i+=1; continue
+            cap=min(cap,ei-1)
+        half=fill-.5*risk; tgt=fill-2*risk; stp=stop; o1=o2=True; res=[]; k=j
+        if same: res=[stop,stop]; o1=o2=False
+        while k<=cap and (o1 or o2):
+            if k>j:
+                if h[k]>=stp:
+                    px=max(o[k],stp)
+                    if o1: res.append(px); o1=False
+                    if o2: res.append(px); o2=False
+                    break
+                if o1 and l[k]<=half: res.append(min(o[k],half)); o1=False; stp=min(stp,fill)
+                if o2 and l[k]<=tgt: res.append(min(o[k],tgt)); o2=False
+            k+=1
+        k=min(k,cap)
+        while len(res)<2: res.append(cv[k])
+        r=float(np.mean([(fill-x)/risk for x in res]))
+        out.append({"sig":dates[i],"fill_d":dates[j],"fill":float(fill),"trig":float(trig),"stop":float(stop),"risk":float(risk),"r":r,
+                    "riskoff":bool(riskoff[j-1]),"vix":float(V.values[j-1]) if not np.isnan(V.values[j-1]) else None,"exit_d":dates[k],"cap_d":dates[cap]})
+        busy=k; i+=1
+    return out
+
+
+def _put_opt_replay(t, tr, end):
+    """Real OPRA replay of one put trade. Returns {'cost','all30','half30'} option returns in % or None."""
+    fd=tr["fill_d"]; ex=next((fd+pd.Timedelta(days=k) for k in range(7,15) if (fd+pd.Timedelta(days=k)).weekday()==4),None)
+    if ex is None: return None
+    exit_last=min(tr["cap_d"],(ex-pd.offsets.BDay(1)).normalize())
+    s30=_rth(_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v2/stocks/{t.replace('-','.')}/bars",{"timeframe":"30Min","start":fd.strftime("%Y-%m-%dT00:00:00Z"),
+        "end":(exit_last+pd.Timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z"),"adjustment":"raw","feed":ALPACA_STOCK_FEED,"limit":2000,"sort":"asc"},pages=2))
+    if not s30: return None
+    # raw prices vs adjusted daily: rescale trigger/stop by the fill-day ratio
+    d0=[b for b in s30 if b[0].normalize().tz_localize(None)==fd]
+    if not d0: return None
+    k_=d0[0][1]/max(1e-9,float(tr.get("open_adj") or d0[0][1]))
+    trig=tr["trig"]*k_; stop=tr["stop"]*k_
+    hit=next((b for b in d0 if b[3]<=trig),None)
+    if hit is None: return None
+    spot=min(hit[1],trig)
+    for exd in (ex,ex-pd.Timedelta(days=1)):
+        inc1,inc2=_strike_inc(spot); syms=[]
+        for inc in (inc1,inc2): syms.append(_occ(t.replace("-",""),exd,float(np.floor(spot*0.97/inc)*inc),"P"))
+        got={}
+        for sy in dict.fromkeys(syms):
+            arr=_alpaca_bars_paged(f"{ALPACA_DATA_BASE_URL}/v1beta1/options/bars",{"symbols":sy,"timeframe":"30Min","start":fd.strftime("%Y-%m-%dT00:00:00Z"),
+                "end":(exit_last+pd.Timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z"),"limit":5000,"sort":"asc"},pages=2) or {}
+            if arr.get(sy): got=_rth(arr[sy]); break
+        if got: break
+    if not got: return None
+    ob=next((b for b in got if b[0]==hit[0]),None) or next((b for b in got if b[0]>=hit[0]),None)
+    if ob is None: return None
+    entry=ob[5]
+    if not entry or entry<=0.02: return None
+    smap={b[0]:b for b in s30}
+    later=[b for b in got if b[0]>ob[0] and b[0].normalize().tz_localize(None)<=exit_last]
+    def sim(half):
+        o1=o2=True; res=[]; stp_opt=None
+        for b in later:
+            sb=smap.get(b[0])
+            if sb and sb[4]>=stop:
+                if o1: res.append(b[5]); o1=False
+                if o2: res.append(b[5]); o2=False
+                break
+            if o1 and b[2]>=entry*1.3:
+                res.append(entry*1.3); o1=False
+                if not half: o2=False; res.append(entry*1.3); break
+                stp_opt=entry
+            elif not o1 and o2 and stp_opt is not None and b[3]<=stp_opt:
+                res.append(stp_opt); o2=False; break
+        last=later[-1][4] if later else entry
+        while len(res)<2: res.append(last)
+        return 100*(np.mean(res)/entry-1)
+    return {"cost":round(entry*100),"all30":sim(False),"half30":sim(True)}
+
+
+def print_put_test():
+    PUT_STATE["running"]=True
+    P=lambda x: print(x,flush=True)
+    try:
+        LST={}
+        for src in (ROTATION_BT_LIST,ROTATION_OOS_LIST):
+            for k_,v in src.items(): LST[k_]=(LST.get(k_,"")+" "+v).strip()
+        sec_of={}
+        for k_,v in LST.items():
+            for t in v.split(): sec_of.setdefault(t,k_)
+        names=sorted(sec_of)
+        cl=lambda x:(lambda df:df["Close"].astype(float) if df is not None else None)(_yf_download_retry(x,"10y","1d",timeout=20,attempts=2))
+        closes={e:cl(e) for e in list(LST)+["SPY","^VIX"]}
+        for k_ in closes:
+            if closes[k_] is not None:
+                ix=pd.DatetimeIndex(closes[k_].index); closes[k_].index=(ix.tz_localize(None) if ix.tz is not None else ix).normalize()
+        P(f"[put] put test · {len(names)} names · mirror of the rotation rule · Risk-Off = SPY below its 50-day and VIX > 20 · stock 2018-03+, options 2024-03+")
+        end=pd.Timestamp.now(tz="UTC").normalize()
+        allt=[]; done=0
+        for t in names:
+            try:
+                df=_yf_download_retry(t,"10y","1d",timeout=20,attempts=2)
+                if df is None or len(df)<300: continue
+                df=df.dropna(subset=["Open","High","Low","Close"])
+                tr=put_rotation_trades(df,closes[sec_of[t]],closes["SPY"],closes["^VIX"],_bt_earnings(t))
+                ix=pd.DatetimeIndex(df.index); ix=(ix.tz_localize(None) if ix.tz is not None else ix).normalize(); op=dict(zip(ix,df["Open"].astype(float).values))
+                for x in tr:
+                    x["t"]=t; x["year"]=x["fill_d"].year; x["open_adj"]=op.get(x["fill_d"])
+                    if x["fill_d"]>=pd.Timestamp("2024-03-01") and x["fill_d"]<=end.tz_localize(None)-pd.Timedelta(days=14):
+                        try: x["opt"]=_put_opt_replay(t,x,end)
+                        except Exception: x["opt"]=None
+                allt+=tr; done+=1
+                if done%25==0: P(f"[put progress] {done}/{len(names)} · trades so far {len(allt)}")
+            except Exception as e: P(f"[put err] {t}: {e!r}"[:160])
+        weeks=max(1,(pd.Timestamp.now()-pd.Timestamp("2018-03-01")).days/7)
+        def stk(lab,tr):
+            if not tr: P(f"[put stock] {lab}: n 0"); return
+            P(f"[put stock] {lab}: n {len(tr)} · win {100*np.mean([x['r']>0 for x in tr]):.1f}% · avg {np.mean([x['r'] for x in tr]):+.3f}R · median {np.median([x['r'] for x in tr]):+.2f}R")
+        stk("all tapes",allt); stk("Risk-Off (SPY < 50d & VIX > 20)",[x for x in allt if x["riskoff"]]); stk("not Risk-Off",[x for x in allt if not x["riskoff"]])
+        stk("VIX > 25",[x for x in allt if (x.get("vix") or 0)>25])
+        ro=[x for x in allt if x["riskoff"]]
+        P("[put stock by year Risk-Off] "+" | ".join(f"{y} n{sum(1 for x in ro if x['year']==y)} win {100*np.mean([x['r']>0 for x in ro if x['year']==y]):.0f}% {np.mean([x['r'] for x in ro if x['year']==y]):+.2f}R" for y in sorted({x['year'] for x in ro})))
+        P(f"[put stock] Risk-Off trades per week while Risk-Off: {len(ro)} total over {weeks:.0f} weeks overall")
+        def opt(lab,tr,key):
+            v=[x["opt"][key] for x in tr if x.get("opt")]
+            if len(v)<5: P(f"[put opt] {lab} {key}: n {len(v)}"); return
+            P(f"[put opt] {lab} · {'all out +30%' if key=='all30' else 'half +30% + break-even runner'}: n {len(v)} · win {100*np.mean([z>0 for z in v]):.0f}% · avg {np.mean(v):+.1f}% · median {np.median(v):+.1f}% · net {np.mean([_pe_net(z,.025) for z in v]):+.1f}% · median cost ${np.median([x['opt']['cost'] for x in tr if x.get('opt')]):.0f}")
+        o24=[x for x in allt if x.get("opt")]
+        P(f"[put opt] 2024-03+ trades with a priced weekly put: {len(o24)} of {sum(1 for x in allt if x['fill_d']>=pd.Timestamp('2024-03-01'))}")
+        for key in ("all30","half30"):
+            opt("all tapes",o24,key); opt("Risk-Off",[x for x in o24 if x["riskoff"]],key); opt("not Risk-Off",[x for x in o24 if not x["riskoff"]],key)
+            opt("Risk-Off, cost <= $200",[x for x in o24 if x["riskoff"] and x["opt"]["cost"]<=200],key)
+            for y in sorted({x['year'] for x in o24}):
+                opt(f"Risk-Off {y}",[x for x in o24 if x["riskoff"] and x["year"]==y],key)
+        P("[put] done")
+    except Exception as e: P(f"[put] failed: {e!r}")
+    finally: PUT_STATE["running"]=False
+
+
+@app.get("/api/backtest/puts/print")
+def api_backtest_puts_print():
+    if PUT_STATE["running"] or time.time()-PUT_STATE["last"]<600: return jsonify({"ok":True,"queued":False})
+    PUT_STATE["last"]=time.time()
+    threading.Thread(target=print_put_test,daemon=True,name="bt-puts").start()
     return jsonify({"ok":True,"queued":True})
 
 

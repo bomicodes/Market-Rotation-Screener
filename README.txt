@@ -1,3 +1,9 @@
+v38.49 (2026-12-10) - put test (log only; user: "How come this doesn't find puts" -> "Yes")
+- /api/backtest/puts/print (workflow kind=puts): mirror of the rotation rule (sector rotating out, weak stock, 2D-1 or
+  failed 2U, sell-stop under the low, 2 sessions, 0.5% skip, cancel on stop, half +0.5R then BE, 2R, 15 sessions,
+  out before earnings). Split by Risk-Off (SPY < 50d and VIX > 20). Real OPRA replay 2024-03+ on a ~3% OTM weekly
+  put (all out +30% / half +30% + BE runner). Log [put ...].
+
 v38.48 (2026-12-10) - post-earnings lane: under-budget call (user: "Yes make the change!")
 - When the ~0.30-delta weekly call costs more than MAX_CONTRACT, the 2:00 pm scan picks the highest-delta call
   under the budget (delta >= 0.10, spread <= 10% of mid), same expiry. Backtest [pexB]: 76% win, +31.7% net (n 38).

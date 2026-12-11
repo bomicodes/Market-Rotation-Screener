@@ -907,3 +907,20 @@ def test_catalyst_watch_rows_filters_and_tags():
     rows=catalyst_watch_rows(up,closes,vols,{"AAA":"XLK"},sec,spy)
     assert [r["ticker"] for r in rows]==["AAA"]
     r=rows[0]; assert r["day1"]=="2026-12-14" and r["sector_rotating_in"] is True and r["role"]=="leader"
+
+
+# ---- v38.49: put test engine ----
+def test_put_rotation_trades_runs():
+    import numpy as np, pandas as pd
+    from app import put_rotation_trades
+    rng=np.random.default_rng(3); n=700
+    idx=pd.bdate_range("2017-01-02",periods=n)
+    px=100*np.exp(np.cumsum(rng.normal(-0.0005,0.015,n)))
+    o=np.r_[px[0],px[:-1]]; h=np.maximum(o,px)*1.01; l=np.minimum(o,px)*0.99
+    df=pd.DataFrame({"Open":o,"High":h,"Low":l,"Close":px},index=idx)
+    sec=pd.Series(100*np.exp(np.cumsum(rng.normal(-0.0003,0.008,n))),index=idx)
+    spy=pd.Series(100*np.exp(np.cumsum(rng.normal(0.0002,0.008,n))),index=idx)
+    vix=pd.Series(22.0,index=idx)
+    tr=put_rotation_trades(df,sec,spy,vix,[])
+    for x in tr:
+        assert -1.6<=x["r"]<=2.01 and x["fill_d"]>x["sig"] and x["stop"]>x["trig"]
