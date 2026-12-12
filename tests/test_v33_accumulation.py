@@ -924,3 +924,11 @@ def test_put_rotation_trades_runs():
     tr=put_rotation_trades(df,sec,spy,vix,[])
     for x in tr:
         assert -1.6<=x["r"]<=2.01 and x["fill_d"]>x["sig"] and x["stop"]>x["trig"]
+
+
+# ---- v38.50: backfill rows are valid setup rows ----
+def test_trial_backfill_rows_shape():
+    from app import TRIAL_BACKFILL_ROWS
+    for r in TRIAL_BACKFILL_ROWS:
+        assert r["lane"] in ("rotation_strat","rotation_laggard") and r["trade_date"]=="2026-12-10"
+        assert r["stop"]<r["entry"]<r["skip_above"] and r["target"]>r["entry"]
