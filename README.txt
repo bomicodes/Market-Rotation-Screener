@@ -1,3 +1,9 @@
+v38.50 (2026-12-11) - nightly board built on final bars; session logging
+- dl_ohlcv_bulk cache key includes the session phase (open/closed), so the nightly never reuses a download taken
+  during market hours. On 12/10 the nightly board came from a ~3:45 pm snapshot and missed LYV (A+) and TMUS.
+- /api/rotation-strat logs the board during the session too (every 30 min, deduped), signal date = last completed bar.
+- Backfill of the two missed 12/10 setups (LYV rotation_strat, TMUS rotation_laggard), idempotent; cache rotstrat-v3850.
+
 v38.49 (2026-12-10) - put test (log only; user: "How come this doesn't find puts" -> "Yes")
 - /api/backtest/puts/print (workflow kind=puts): mirror of the rotation rule (sector rotating out, weak stock, 2D-1 or
   failed 2U, sell-stop under the low, 2 sessions, 0.5% skip, cancel on stop, half +0.5R then BE, 2R, 15 sessions,

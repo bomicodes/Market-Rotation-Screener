@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.49"
+APP_VERSION = "38.50"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -5455,6 +5455,7 @@ def trial_score(items, n_target=TRIAL_N, win_bar=TRIAL_WIN):
 
 
 def trial_payload():
+    _trial_backfill()   # v38.50: idempotent
     items=[]; open_=[]
     try:
         backend=_setup_storage_backend()
@@ -5616,7 +5617,11 @@ def dl_ohlcv_bulk(tickers, period="9mo"):
     Kept in memory for an hour so the group-flow and base scans share one download."""
     tickers=list(dict.fromkeys([t for t in tickers if t]))
     if not tickers: return {}
-    key=f"ohlcv-bulk:{period}:{hash(tuple(sorted(tickers)))}"
+    # v38.50: the phase is part of the key. A download taken during the session (half-formed last bar) is
+    # never reused after the close: on 12/10 the nightly board was built from a ~3:45 pm snapshot and
+    # missed LYV / TMUS, which only formed their signal candles into the close.
+    _n=_et_now(); _ph=f"{_n.date()}:{'C' if (_n.weekday()>=5 or _n.hour*60+_n.minute>=965 or _n.hour*60+_n.minute<570) else 'O'}"
+    key=f"ohlcv-bulk:{period}:{_ph}:{hash(tuple(sorted(tickers)))}"
     hit=CACHE.get(key)
     if hit and time.time()-hit[0]<3600: return hit[1]
     out=_dl_ohlcv_bulk_raw(tickers,period)
@@ -7489,6 +7494,36 @@ def rotation_today_status(entry, stop, skip_above, bars):
 
 
 _ROT_LIVE={"t":0.0,"key":"","bars":{}}
+_ROT_SESSION_LOG={"t":0.0}
+
+
+def _rotation_session_log(payload):
+    """v38.50: during the session, log the board's setups (signal date = the last completed bar) so a
+    setup that the nightly missed is still tracked. setup_log dedupes on (trade_date, ticker, lane)."""
+    if not market_open_now() or not payload.get("bar_date") or not payload.get("rows"): return 0
+    if time.time()-_ROT_SESSION_LOG["t"]<1800: return 0
+    _ROT_SESSION_LOG["t"]=time.time()
+    rows=rotation_strat_log_rows(payload,payload["bar_date"])
+    for r in rows: r["logged_by"]="session"
+    n=log_setups(rows)
+    if n: print(f"[rotation session log] {payload['bar_date']} added {n}",flush=True)
+    return n
+
+
+# v38.50: setups the 12/10 nightly missed (stale intraday snapshot); both showed on the 12/11 board.
+TRIAL_BACKFILL_ROWS=[
+    {"ticker":"LYV","trade_date":"2026-12-10","lane":"rotation_strat","direction":"bullish","fill":"stop","entry":194.31,"stop":191.51,"target":199.91,"rr":2.0,
+     "max_wait":2,"cancel_on_stop":True,"skip_above":195.28,"no_fail_exit":True,"half_at":195.71,"signal":"failed 2D","logged_by":"backfill v38.50","max_hold":15,"tier":"A+"},
+    {"ticker":"TMUS","trade_date":"2026-12-10","lane":"rotation_laggard","direction":"bullish","fill":"stop","entry":163.27,"stop":159.74,"target":170.33,"rr":2.0,
+     "max_wait":2,"cancel_on_stop":True,"skip_above":164.09,"no_fail_exit":True,"half_at":165.04,"signal":"2D-1","logged_by":"backfill v38.50","max_hold":15,"tier":"laggard"},
+]
+
+
+def _trial_backfill():
+    try:
+        n=log_setups(TRIAL_BACKFILL_ROWS)
+        if n: print(f"[trial backfill] added {n}",flush=True)
+    except Exception as e: print(f"[trial backfill] {e}",flush=True)
 
 
 def _rotation_live_status(rows):
@@ -7520,6 +7555,10 @@ def _rotation_live_status(rows):
 def rotation_strat_payload(budget=250, top=8, weekly=True):
     memberships,data,rrg=_group_universe()
     data=_completed_bars_only(data)   # v38.42: no signals on a half-formed bar
+    try:
+        _bi=pd.DatetimeIndex((data.get("SPY") if isinstance(data,dict) else None).index)
+        _bar_date=str((_bi.tz_convert("America/New_York") if _bi.tz is not None else _bi)[-1].date())
+    except Exception: _bar_date=None
     spy=data.get("SPY"); cands=[]; seen=0; above=[]
     for t,gl in memberships.items():
         secs=[g for g in gl if g in SECTORS]
@@ -7647,7 +7686,7 @@ def rotation_strat_payload(budget=250, top=8, weekly=True):
                 try: _nightly_free_memory(("visible-","alpaca-intraday","alpaca-hour","yf-","chart-","strat-","options-scan","options-v"))
                 except Exception: pass
     rows.sort(key=lambda z:(z.get("mode")!="leader",{"A+":0}.get(z.get("tier"),1),-(z.get("rank_score") or 0),-(z.get("ftfc_count") or 0),-z["sector_vs_spy_20d"]))
-    return {"available":True,"rows":rows,"candidates":len(cands),"scanned":seen,"rejected":rejected[:15],"weekly":weekly,"breadth":breadth,"weak_breadth":weak,
+    return {"available":True,"bar_date":_bar_date,"rows":rows,"candidates":len(cands),"scanned":seen,"rejected":rejected[:15],"weekly":weekly,"breadth":breadth,"weak_breadth":weak,
             "rules":"Leader (beats its SPDR sector, above the 50-day) in a sector beating SPY and improving; weekly candle green; "
                     "STRAT 2U-1 inside bar or failed 2D on the latest bar. Buy-stop over the signal high for the next session only, "
                     "stop at the signal low. Laggards (2+ pts behind the sector, above the 50-day, 2D or 2D-1 entry): sell all at +30%. A+ = score 4+ (FTFC 3, quiet volume 1, weak breadth 1, uncrowded calls 1, fresh earnings 1). Options: weekly call ~3% OTM (OTM_PCT); sell half at +30% premium (base hit), runner with a break-even stop; if earnings or a product/investor event falls inside the hold, sell by the close the session before. Ranked by FTFC, fresh earnings, quiet volume and uncrowded calls. Check footprint delta on the trigger bar before entering."}
@@ -7746,8 +7785,10 @@ def api_rotation_strat():
         try: budget=int(float(request.args.get("budget") or 250))
         except Exception: budget=250
         force=request.args.get("refresh")=="1"
-        payload,stale,err=cached_refresh_safe(f"rotstrat-v3842:{budget}",lambda:rotation_strat_payload(budget),force=force,ttl=6*3600)
+        payload,stale,err=cached_refresh_safe(f"rotstrat-v3850:{budget}",lambda:rotation_strat_payload(budget),force=force,ttl=6*3600)
         payload=dict(payload or {})
+        try: _rotation_session_log(payload)
+        except Exception as e: print(f"[rotation midday log] {e}",flush=True)
         try: payload["rows"]=_rotation_live_status(payload.get("rows") or [])
         except Exception: pass
         return jsonify({"ok":True,**payload,"stale":stale,"refresh_error":err})
@@ -11965,6 +12006,7 @@ def nightly_run():
             st["counts"]["index_logged"]=log_setups(index_pullback_log_rows(ip,server_regime(m)))
         except Exception as e: st["errors"].append(f"index pullback: {e}")
         st["stage"]="rotation strat"
+        _trial_backfill()
         try:
             rs_=get(f"/api/rotation-strat?refresh=1&budget={budget}")
             st["counts"]["rotation_strat"]=len(rs_.get("rows") or [])
