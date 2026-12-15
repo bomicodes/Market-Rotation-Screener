@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.50"
+APP_VERSION = "38.51"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -5467,6 +5467,12 @@ def trial_payload():
         for r in rows:
             rr=dict(r) if hasattr(r,"keys") else dict(zip(("trade_date","ticker","lane","outcome"),r))
             oc=json.loads(rr["outcome"]) if rr.get("outcome") else {}; st=oc.get("status")
+            # v38.51: grade the lane's actual plan: half at +0.5R, then break-even on the rest (the "pbe" result).
+            # The primary grade is all-or-nothing (stop / 2R), which scored LYV -1R although its half was sold.
+            pb=oc.get("pbe") or {}
+            if pb.get("status") in ("win","loss","timeout") and pb.get("r") is not None:
+                oc={**oc,"r":pb["r"]}; st=pb["status"]
+            elif pb.get("status")=="open": st="open"
             if st in ("win","loss","timeout") and oc.get("r") is not None:
                 items.append({"date":rr["trade_date"],"ticker":rr["ticker"],"lane":rr["lane"],"result":round(float(oc["r"]),2),"unit":"R"})
             elif st=="open": open_.append({"date":rr["trade_date"],"ticker":rr["ticker"],"lane":rr["lane"]})

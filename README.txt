@@ -1,3 +1,7 @@
+v38.51 (2026-12-14) - trial grades the lane's plan
+- The trial scorecard uses the half-at-+0.5R-then-break-even result ("pbe") for rotation trades, which is the
+  lane's plan, instead of the all-or-nothing stop/2R grade (LYV: half sold 12/11, runner stopped at break-even 12/14).
+
 v38.50 (2026-12-11) - nightly board built on final bars; session logging
 - dl_ohlcv_bulk cache key includes the session phase (open/closed), so the nightly never reuses a download taken
   during market hours. On 12/10 the nightly board came from a ~3:45 pm snapshot and missed LYV (A+) and TMUS.
