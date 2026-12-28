@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.51"
+APP_VERSION = "38.52"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -4999,11 +4999,11 @@ def log_setups(rows):
             if not all(_safe_float(r.get(k)) for k in ("entry","stop","target")): continue
             vals=(d,t,lane,str(r.get("direction") or "bullish"),now,json.dumps(r,default=str))
             if backend=="postgresql":
-                con.execute("""INSERT INTO setup_log(trade_date,ticker,lane,direction,created_at,payload) VALUES(%s,%s,%s,%s,%s,%s)
+                cur=con.execute("""INSERT INTO setup_log(trade_date,ticker,lane,direction,created_at,payload) VALUES(%s,%s,%s,%s,%s,%s)
                   ON CONFLICT(trade_date,ticker,lane) DO NOTHING""",vals)
             else:
-                con.execute("INSERT OR IGNORE INTO setup_log(trade_date,ticker,lane,direction,created_at,payload) VALUES(?,?,?,?,?,?)",vals)
-            n+=1
+                cur=con.execute("INSERT OR IGNORE INTO setup_log(trade_date,ticker,lane,direction,created_at,payload) VALUES(?,?,?,?,?,?)",vals)
+            n+=max(0,cur.rowcount or 0)   # v38.52: count rows really added, not ones already logged
         con.commit()
     return n
 
@@ -5454,6 +5454,42 @@ def trial_score(items, n_target=TRIAL_N, win_bar=TRIAL_WIN):
             "verdict":verdict,"trades":list(reversed(cl))[:25]}
 
 
+def trial_budget_fit(lane, payload):
+    """Pure. v38.52: did the suggested contract fit the budget when the setup was logged?
+    {fits: True/False/None, cost, alt_cost}. None = no contract was recorded. Information only: it
+    does not change what the trial counts."""
+    pl=payload or {}; c=pl.get("contract") or {}
+    if lane=="pe_cont":
+        if not c.get("cost"): return {"fits":None,"cost":None,"alt_cost":None}
+        fits=not c["over_budget"] if "over_budget" in c else (True if c.get("budget_pick") else c["cost"]<=board_budget())
+        return {"fits":fits,"cost":c["cost"],"alt_cost":None}
+    w=pl.get("weekly_pick") or {}
+    if w.get("cost") is None or "over_budget" not in w: return {"fits":None,"cost":None,"alt_cost":None}
+    fits=not w["over_budget"]
+    return {"fits":fits,"cost":w["cost"],"alt_cost":None if fits else c.get("cost")}
+
+
+def trial_digest_lines(t):
+    """Pure. v38.52: the trial score and each trade's budget fit, as plain-text digest lines."""
+    def fit(x):
+        b=x.get("budget") or {}
+        if b.get("fits") is None: return "budget ?"
+        if b["fits"]: return f"fit ${b['cost']:.0f}"
+        return f"OVER ${b['cost']:.0f}"+(f", other contract ${b['alt_cost']:.0f}" if b.get("alt_cost") else "")
+    def res(x): return f"{x['result']:+}{'R' if x.get('unit')=='R' else '%'}"
+    tr=t.get("trades") or []; op=t.get("open") or []
+    f=[x for x in tr if (x.get("budget") or {}).get("fits") is True]
+    o=[x for x in tr if (x.get("budget") or {}).get("fits") is False]
+    w=lambda xs:sum(1 for x in xs if (x.get("result") or 0)>0)
+    head=(f"[digest trial] {t.get('closed')}/{t.get('target')} closed · {t.get('wins')} won ({t.get('win_rate')}%, bar {t.get('win_bar')}%) · "
+          f"rotation avg {t.get('avg_r')}R · post-earnings avg {t.get('avg_pct')}% · {t.get('verdict')} · "
+          f"fit the budget {w(f)}/{len(f)} won · over budget {w(o)}/{len(o)} won · unknown {len(tr)-len(f)-len(o)}")
+    row=lambda x:f"{x.get('ticker')} {x.get('lane')} {str(x.get('date'))[5:]}"
+    return [head,
+            "[digest trial closed] "+(" | ".join(f"{row(x)} {res(x)} ({fit(x)})" for x in tr) or "none"),
+            "[digest trial open] "+(" | ".join(f"{row(x)} ({fit(x)})" for x in op) or "none")]
+
+
 def trial_payload():
     _trial_backfill()   # v38.50: idempotent
     items=[]; open_=[]
@@ -5461,11 +5497,12 @@ def trial_payload():
         backend=_setup_storage_backend()
         with _setup_db() as con:
             _setup_log_table(con,backend); con.commit()
-            q=("SELECT trade_date,ticker,lane,outcome FROM setup_log WHERE trade_date>=%s AND lane IN ('rotation_strat','rotation_laggard')" if backend=="postgresql"
-               else "SELECT trade_date,ticker,lane,outcome FROM setup_log WHERE trade_date>=? AND lane IN ('rotation_strat','rotation_laggard')")
+            q=("SELECT trade_date,ticker,lane,payload,outcome FROM setup_log WHERE trade_date>=%s AND lane IN ('rotation_strat','rotation_laggard')" if backend=="postgresql"
+               else "SELECT trade_date,ticker,lane,payload,outcome FROM setup_log WHERE trade_date>=? AND lane IN ('rotation_strat','rotation_laggard')")
             rows=con.execute(q,(TRIAL_START,)).fetchall()
         for r in rows:
-            rr=dict(r) if hasattr(r,"keys") else dict(zip(("trade_date","ticker","lane","outcome"),r))
+            rr=dict(r) if hasattr(r,"keys") else dict(zip(("trade_date","ticker","lane","payload","outcome"),r))
+            bf=trial_budget_fit(rr["lane"],json.loads(rr["payload"]) if rr.get("payload") else {})
             oc=json.loads(rr["outcome"]) if rr.get("outcome") else {}; st=oc.get("status")
             # v38.51: grade the lane's actual plan: half at +0.5R, then break-even on the rest (the "pbe" result).
             # The primary grade is all-or-nothing (stop / 2R), which scored LYV -1R although its half was sold.
@@ -5474,8 +5511,8 @@ def trial_payload():
                 oc={**oc,"r":pb["r"]}; st=pb["status"]
             elif pb.get("status")=="open": st="open"
             if st in ("win","loss","timeout") and oc.get("r") is not None:
-                items.append({"date":rr["trade_date"],"ticker":rr["ticker"],"lane":rr["lane"],"result":round(float(oc["r"]),2),"unit":"R"})
-            elif st=="open": open_.append({"date":rr["trade_date"],"ticker":rr["ticker"],"lane":rr["lane"]})
+                items.append({"date":rr["trade_date"],"ticker":rr["ticker"],"lane":rr["lane"],"result":round(float(oc["r"]),2),"unit":"R","budget":bf})
+            elif st=="open": open_.append({"date":rr["trade_date"],"ticker":rr["ticker"],"lane":rr["lane"],"budget":bf})
     except Exception as e: print(f"[trial] record: {e}",flush=True)
     try:
         for x in _kv_get("pe-cont-log",[]) or []:
@@ -5485,8 +5522,8 @@ def trial_payload():
             if d<TRIAL_START: continue
             oc=x.get("outcome") or {}
             if oc.get("status")=="closed" and oc.get("pct") is not None:
-                items.append({"date":d,"ticker":x.get("ticker"),"lane":"pe_cont","result":round(float(oc["pct"]),1),"unit":"%"})
-            else: open_.append({"date":d,"ticker":x.get("ticker"),"lane":"pe_cont"})
+                items.append({"date":d,"ticker":x.get("ticker"),"lane":"pe_cont","result":round(float(oc["pct"]),1),"unit":"%","budget":trial_budget_fit("pe_cont",x)})
+            else: open_.append({"date":d,"ticker":x.get("ticker"),"lane":"pe_cont","budget":trial_budget_fit("pe_cont",x)})
     except Exception as e: print(f"[trial] pe: {e}",flush=True)
     return {"start":TRIAL_START,**trial_score(items),"open":open_}
 
@@ -11729,6 +11766,8 @@ def build_digest(kind="nightly"):
     out.append("[digest trades closed 12d] "+(" | ".join(done[:30]) or "none"))
     lanes_=tr.get("lanes") or []
     out.append("[digest lanes] "+" | ".join(f"{l['lane']} {l.get('wins')}-{l.get('losses')} win {l.get('win_rate')}% avg {l.get('avg_r')}R · +50% premium hit {l.get('tp1_rate')}% of {l.get('tp1_n')} · calls {l.get('long_avg_r')} puts {l.get('short_avg_r')}" for l in lanes_))
+    try: out+=trial_digest_lines(trial_payload())
+    except Exception as e: out.append(f"[digest error trial] {e!r}")
     try:
         pr=pe_cont_record(); pl=_kv_get("pe-cont-latest",{}) or {}
         out.append(f"[digest pe-cont] last scan {pl.get('asof')} setups {len(pl.get('rows') or [])} · calls closed {pr['closed']} won {pr['wins']} avg {pr['avg_pct']}% · watch puts closed {pr['puts_watch']['closed']} won {pr['puts_watch']['wins']} avg {pr['puts_watch']['avg_pct']}% · watch bounces closed {pr['bounce_watch']['closed']} won {pr['bounce_watch']['wins']} avg {pr['bounce_watch']['avg_pct']}% · "+" | ".join(
