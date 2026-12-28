@@ -932,3 +932,44 @@ def test_trial_backfill_rows_shape():
     for r in TRIAL_BACKFILL_ROWS:
         assert r["lane"] in ("rotation_strat","rotation_laggard") and r["trade_date"]=="2026-12-10"
         assert r["stop"]<r["entry"]<r["skip_above"] and r["target"]>r["entry"]
+
+
+# ---- v38.52: honest log counts, trial digest lines with budget fit ----
+def test_log_setups_counts_only_new_rows(tmp_path, monkeypatch):
+    import sqlite3, app
+    monkeypatch.setattr(app,"_setup_storage_backend",lambda:"sqlite")
+    monkeypatch.setattr(app,"_setup_db",lambda:sqlite3.connect(tmp_path/"t.db"))
+    assert app.log_setups(app.TRIAL_BACKFILL_ROWS)==2
+    assert app.log_setups(app.TRIAL_BACKFILL_ROWS)==0
+    with sqlite3.connect(tmp_path/"t.db") as con:
+        assert con.execute("SELECT COUNT(*) FROM setup_log").fetchone()[0]==2
+
+def test_trial_budget_fit():
+    from app import trial_budget_fit as f
+    assert f("rotation_strat",{"weekly_pick":{"cost":488,"over_budget":True},"contract":{"cost":142}})=={"fits":False,"cost":488,"alt_cost":142}
+    assert f("rotation_laggard",{"weekly_pick":{"cost":20,"over_budget":False}})["fits"] is True
+    for pl in ({},{"weekly_pick":None},{"weekly_pick":{"error":"x"}}): assert f("rotation_strat",pl)["fits"] is None
+    assert f("pe_cont",{"contract":{"cost":150,"budget_pick":True}})["fits"] is True
+
+def test_trial_digest_lines():
+    from app import trial_score, trial_digest_lines
+    t=trial_score([{"date":"2026-12-22","ticker":"META","lane":"rotation_strat","result":-1.0,"unit":"R","budget":{"fits":False,"cost":488,"alt_cost":None}},
+                   {"date":"2026-12-16","ticker":"T","lane":"rotation_laggard","result":1.25,"unit":"R","budget":{"fits":True,"cost":20}},
+                   {"date":"2026-12-10","ticker":"LYV","lane":"rotation_strat","result":0.25,"unit":"R","budget":{"fits":None}}])
+    a,b,c=trial_digest_lines({**t,"open":[]})
+    assert a.startswith("[digest trial] 3/20 closed · 2 won (67%") and "fit the budget 1/1 won" in a and "over budget 0/1 won" in a and "unknown 1" in a
+    assert "META rotation_strat 12-22 -1.0R (OVER $488)" in b and "(budget ?)" in b and c.endswith("none")
+
+def test_trial_payload_end_to_end(tmp_path, monkeypatch):
+    import sqlite3, json, app
+    monkeypatch.setenv("MAX_CONTRACT","200")
+    monkeypatch.setattr(app,"_setup_storage_backend",lambda:"sqlite")
+    monkeypatch.setattr(app,"_setup_db",lambda:sqlite3.connect(tmp_path/"t.db"))
+    # a post-earnings row logged before v38.48 has no over_budget field
+    pe=[{"ticker":"SNPS","date":"2026-12-09","side":"C","contract":{"cost":763},"outcome":{"status":"closed","pct":-55.4}}]
+    monkeypatch.setattr(app,"_kv_get",lambda k,d=None:pe if k=="pe-cont-log" else d)
+    app.log_setups([{"ticker":"META","trade_date":"2026-12-22","lane":"rotation_strat","entry":735.87,"stop":725.08,"target":757.45,"weekly_pick":{"cost":488,"over_budget":True}}])
+    with sqlite3.connect(tmp_path/"t.db") as con:
+        con.execute("UPDATE setup_log SET outcome=? WHERE ticker='META'",(json.dumps({"status":"loss","r":-1.0}),))
+    t=app.trial_payload(); lines=app.trial_digest_lines(t)
+    assert t["closed"]==2 and "SNPS pe_cont 12-09 -55.4% (OVER $763)" in lines[1] and "META rotation_strat 12-22 -1.0R (OVER $488)" in lines[1]

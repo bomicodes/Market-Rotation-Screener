@@ -1,3 +1,9 @@
+v38.52 (2026-12-27) - trial scorekeeping
+- log_setups counts only rows really added. The 12/10 backfill logged "added 2" every night although the
+  database ignored the duplicates; no trade was ever counted twice.
+- The digest prints the trial score, plus each trade's result and whether its suggested contract fit the
+  budget when logged ([digest trial], [digest trial closed], [digest trial open]). Trial rules are unchanged.
+
 v38.51 (2026-12-14) - trial grades the lane's plan
 - The trial scorecard uses the half-at-+0.5R-then-break-even result ("pbe") for rotation trades, which is the
   lane's plan, instead of the all-or-nothing stop/2R grade (LYV: half sold 12/11, runner stopped at break-even 12/14).
