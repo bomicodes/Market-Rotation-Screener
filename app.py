@@ -11,7 +11,7 @@ import requests
 import yfinance as yf
 
 app = Flask(__name__)
-APP_VERSION = "38.52"
+APP_VERSION = "38.53"
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
 PORT = int(os.environ.get("PORT", "8765"))
 SCREENER_PASSWORD = os.environ.get("SCREENER_PASSWORD", "").strip()
@@ -5456,17 +5456,27 @@ def trial_score(items, n_target=TRIAL_N, win_bar=TRIAL_WIN):
 
 def trial_budget_fit(lane, payload):
     """Pure. v38.52: did the suggested contract fit the budget when the setup was logged?
-    {fits: True/False/None, cost, alt_cost}. None = no contract was recorded. Information only: it
-    does not change what the trial counts."""
+    {fits: True/False/None, cost, alt_cost}. None = no contract was recorded.
+    v38.53: fits False is left out of the trial (trial_split_budget); None still counts."""
     pl=payload or {}; c=pl.get("contract") or {}
     if lane=="pe_cont":
-        if not c.get("cost"): return {"fits":None,"cost":None,"alt_cost":None}
-        fits=not c["over_budget"] if "over_budget" in c else (True if c.get("budget_pick") else c["cost"]<=board_budget())
-        return {"fits":fits,"cost":c["cost"],"alt_cost":None}
+        # the pe-cont log keeps only the fill price, so the cost falls back to fill x 100
+        cost=_safe_float(c.get("cost")) or round((_safe_float(pl.get("fill")) or 0)*100)
+        if not cost: return {"fits":None,"cost":None,"alt_cost":None}
+        fits=not c["over_budget"] if "over_budget" in c else cost<=board_budget()
+        return {"fits":fits,"cost":cost,"alt_cost":None}
     w=pl.get("weekly_pick") or {}
     if w.get("cost") is None or "over_budget" not in w: return {"fits":None,"cost":None,"alt_cost":None}
     fits=not w["over_budget"]
     return {"fits":fits,"cost":w["cost"],"alt_cost":None if fits else c.get("cost")}
+
+
+def trial_split_budget(items):
+    """Pure. v38.53 (user, 12/27): the trial counts only trades the user could take. Every trade whose
+    suggested contract was over the budget when logged is left out, winners and losers alike.
+    Returns (counted, excluded)."""
+    over=lambda x:(x.get("budget") or {}).get("fits") is False
+    return [x for x in items if not over(x)],[x for x in items if over(x)]
 
 
 def trial_digest_lines(t):
@@ -5478,16 +5488,15 @@ def trial_digest_lines(t):
         return f"OVER ${b['cost']:.0f}"+(f", other contract ${b['alt_cost']:.0f}" if b.get("alt_cost") else "")
     def res(x): return f"{x['result']:+}{'R' if x.get('unit')=='R' else '%'}"
     tr=t.get("trades") or []; op=t.get("open") or []
-    f=[x for x in tr if (x.get("budget") or {}).get("fits") is True]
-    o=[x for x in tr if (x.get("budget") or {}).get("fits") is False]
-    w=lambda xs:sum(1 for x in xs if (x.get("result") or 0)>0)
+    ex=t.get("excluded") or []; unk=sum(1 for x in tr if (x.get("budget") or {}).get("fits") is None)
     head=(f"[digest trial] {t.get('closed')}/{t.get('target')} closed · {t.get('wins')} won ({t.get('win_rate')}%, bar {t.get('win_bar')}%) · "
           f"rotation avg {t.get('avg_r')}R · post-earnings avg {t.get('avg_pct')}% · {t.get('verdict')} · "
-          f"fit the budget {w(f)}/{len(f)} won · over budget {w(o)}/{len(o)} won · unknown {len(tr)-len(f)-len(o)}")
+          f"left out as over budget {len(ex)} · contract cost not recorded {unk}")
     row=lambda x:f"{x.get('ticker')} {x.get('lane')} {str(x.get('date'))[5:]}"
     return [head,
             "[digest trial closed] "+(" | ".join(f"{row(x)} {res(x)} ({fit(x)})" for x in tr) or "none"),
-            "[digest trial open] "+(" | ".join(f"{row(x)} ({fit(x)})" for x in op) or "none")]
+            "[digest trial open] "+(" | ".join(f"{row(x)} ({fit(x)})" for x in op) or "none"),
+            "[digest trial left out] "+(" | ".join(f"{row(x)} {res(x) if x.get('result') is not None else 'open'} ({fit(x)})" for x in ex) or "none")]
 
 
 def trial_payload():
@@ -5517,7 +5526,6 @@ def trial_payload():
     try:
         for x in _kv_get("pe-cont-log",[]) or []:
             if x.get("watch") or (x.get("kind") or ("continuation" if x.get("side","C")=="C" else "mirror put"))!="continuation": continue
-            if (x.get("contract") or {}).get("over_budget"): continue   # v38.48: nothing buyable under the budget
             d=str(x.get("date") or x.get("asof") or "")[:10]
             if d<TRIAL_START: continue
             oc=x.get("outcome") or {}
@@ -5525,7 +5533,9 @@ def trial_payload():
                 items.append({"date":d,"ticker":x.get("ticker"),"lane":"pe_cont","result":round(float(oc["pct"]),1),"unit":"%","budget":trial_budget_fit("pe_cont",x)})
             else: open_.append({"date":d,"ticker":x.get("ticker"),"lane":"pe_cont","budget":trial_budget_fit("pe_cont",x)})
     except Exception as e: print(f"[trial] pe: {e}",flush=True)
-    return {"start":TRIAL_START,**trial_score(items),"open":open_}
+    items,ex1=trial_split_budget(items); open_,ex2=trial_split_budget(open_)
+    excluded=sorted(ex1+ex2,key=lambda x:str(x.get("date")),reverse=True)
+    return {"start":TRIAL_START,**trial_score(items),"open":open_,"excluded":excluded}
 
 
 @app.get("/api/trial")
@@ -19938,9 +19948,10 @@ setTimeout(async()=>{try{await window.__v349Gate;v37LoadCatalysts()}catch(e){}},
     tile('Rotation avg',j.avg_r==null?'—':(j.avg_r>0?'+':'')+j.avg_r+'R',j.avg_r==null?null:(j.avg_r>0?'#3DD68C':'#FF8A78'))+
     tile('Post-earnings avg',j.avg_pct==null?'—':(j.avg_pct>0?'+':'')+j.avg_pct+'%',j.avg_pct==null?null:(j.avg_pct>0?'#3DD68C':'#FF8A78'))+'</div>'+
     '<div style="height:6px;background:#1A2330;border-radius:99px;overflow:hidden"><div style="height:6px;width:'+pct+'%;background:#3DD68C"></div></div>'+
-    '<div class="v32Muted" style="font-size:12.5px;margin-top:8px;line-height:1.5">Rules: take every rotation buy-stop and every 2:00 pm post-earnings call exactly as written, same small size. '+
+    '<div class="v32Muted" style="font-size:12.5px;margin-top:8px;line-height:1.5">Rules: take every rotation buy-stop and every 2:00 pm post-earnings call exactly as written, same small size. Trades whose suggested contract cost more than your budget are left out, win or lose. '+
     'Pass = at least '+esc(j.win_bar)+'% winners and a positive average after '+esc(j.target)+' closed trades. Miss = stop building.</div>';
    if((j.open||[]).length)html+='<div style="font-size:12.5px;margin-top:6px;color:#B7C2CF">Open or waiting: '+j.open.map(function(x){return esc(x.ticker)}).join(', ')+'</div>';
+   if((j.excluded||[]).length)html+='<div class="v32Muted" style="font-size:12.5px;margin-top:6px">Left out, over budget: '+j.excluded.map(function(x){return esc(x.ticker)+' '+(x.result==null?'open':(x.result>0?'+':'')+esc(x.result)+(x.unit==='R'?'R':'%'))+' ($'+esc(Math.round((x.budget||{}).cost||0))+')'}).join(' · ')+'</div>';
    if((j.trades||[]).length)html+='<div style="font-size:12.5px;margin-top:6px;color:#B7C2CF">Closed: '+j.trades.map(function(x){var c=x.result>0?'#3DD68C':'#FF8A78';return '<span style="color:'+c+'">'+esc(x.ticker)+' '+(x.result>0?'+':'')+esc(x.result)+(x.unit==='R'?'R':'%')+'</span>'}).join(' · ')+'</div>';
    host.innerHTML=html;
   }).catch(function(){sub.textContent='unavailable'});

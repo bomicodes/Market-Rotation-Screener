@@ -1,3 +1,8 @@
+v38.53 (2026-12-27) - trial counts only trades that fit the budget
+- Any trade whose suggested contract was over the budget when logged is left out of the trial, win or lose,
+  open or closed. It is still listed ("left out"). Trades with no recorded contract cost still count.
+- Post-earnings trades use fill x 100 as the cost; their log never carried the over-budget flag.
+
 v38.52 (2026-12-27) - trial scorekeeping
 - log_setups counts only rows really added. The 12/10 backfill logged "added 2" every night although the
   database ignored the duplicates; no trade was ever counted twice.
